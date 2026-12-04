@@ -11,14 +11,22 @@ export const Step = Schema.Struct({
   verify: Schema.optionalKey(Schema.String),
   expect: Schema.optionalKey(Schema.String),
   on_fail: Schema.optionalKey(Schema.String),
+  /** The command needs administrator rights: the smaller model runs it with run_as_admin, which asks the user first. */
+  admin: Schema.optionalKey(Schema.Boolean),
 })
 export type Step = typeof Step.Type
 
 export const Plan = Schema.Struct({
   summary: Schema.String,
+  /** After a failure: which command was wrong and why, so the smaller model reads it before it retries. */
+  diagnosis: Schema.optionalKey(Schema.String),
   assumptions: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   steps: Schema.Array(Step),
   needs_user: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Facts the expert lacks: the smaller model looks them up (web search, fetch, reading files) and asks again with them. */
+  research: Schema.optionalKey(Schema.Array(Schema.String)),
+  // Set only when the expert, with evidence, says the goal cannot be reached on this machine: the plugin then stops asking.
+  impossible: Schema.optionalKey(Schema.Boolean),
 })
 export type Plan = typeof Plan.Type
 
@@ -41,11 +49,19 @@ export const Review = Schema.Struct({
   score: Schema.optionalKey(Schema.Finite),
   reason: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   lessons: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  // Whether the goal can be reached at all on this machine, judged from the evidence; "not_possible" ends the retries.
+  feasibility: Schema.optionalKey(Schema.Literals(["possible", "not_possible", "unclear"])),
+  // What the smaller model should do next to finish, in one or two sentences.
+  direction: Schema.optionalKey(Schema.String),
+  // Other ways to the same goal, or the closest thing that can be done, for the user and for the next attempt.
+  alternatives: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 })
 export type Review = typeof Review.Type
 
 export interface ReviewedStep {
   readonly actor: string
+  /** "shell" for a command; the board only counts those. */
+  readonly tool?: string
   /** The shell command, or a short summary of another tool's input, already redacted. */
   readonly summary: string
   readonly ok: boolean
@@ -57,6 +73,8 @@ const decodeReview = Schema.decodeUnknownOption(Schema.fromJsonString(Review))
 const REVIEW_STEPS = 40
 const REVIEW_OUTPUT_LINES = 8
 const MAX_LESSONS = 5
+const MAX_ALTERNATIVES = 4
+const RETRY = "\nYour previous reply was not valid JSON. Reply with the JSON object only."
 
 export function parse(text: string) {
   return Option.getOrUndefined(decodePlan(jsonObject(text)))
@@ -64,7 +82,13 @@ export function parse(text: string) {
 
 export function parseReview(text: string) {
   const review = Option.getOrUndefined(decodeReview(jsonObject(text)))
-  return review && { ...review, lessons: review.lessons.filter((item) => item.trim().length > 0).slice(0, MAX_LESSONS) }
+  return (
+    review && {
+      ...review,
+      lessons: review.lessons.filter((item) => item.trim().length > 0).slice(0, MAX_LESSONS),
+      alternatives: review.alternatives.filter((item) => item.trim().length > 0).slice(0, MAX_ALTERNATIVES),
+    }
+  )
 }
 
 // Experts sometimes wrap the JSON in a code fence or add a sentence around it.
@@ -79,27 +103,42 @@ export function reviewPrompt(input: {
   readonly task: string
   readonly plans: ReadonlyArray<readonly [string, Plan]>
   readonly executed: ReadonlyArray<ReviewedStep>
+  /** The whole chat so far, from HybridTranscript. */
+  readonly conversation?: string
+  readonly retry?: boolean
 }) {
-  const steps = input.executed.slice(-REVIEW_STEPS)
   return render(REVIEW, {
+    conversation: input.conversation ? `<conversation>\n${escape(input.conversation)}\n</conversation>\n` : "",
     os: input.environment.os,
     arch: input.environment.arch,
     shell: input.environment.shell,
     cwd: input.environment.cwd,
     task: escape(input.task),
-    plans: input.plans
-      .map(([id, plan]) => `<plan id="${escape(id)}">\n${escape(JSON.stringify(plan))}\n</plan>\n`)
-      .join(""),
-    executed: [
-      ...(input.executed.length > steps.length ? [`[${input.executed.length - steps.length} earlier steps omitted]`] : []),
-      ...steps.map((step, index) =>
-        [
-          `${index + 1}. [${step.ok ? "ok" : "FAILED"}] (${step.actor}) ${escape(step.summary)}`,
-          ...(step.output.trim() ? [escape(tail(step.output.trim(), REVIEW_OUTPUT_LINES)).replace(/^/gm, "   ")] : []),
-        ].join("\n"),
-      ),
-    ].join("\n"),
-  })
+    plans:
+      input.plans
+        .map(([id, plan]) => `<plan id="${escape(id)}">\n${escape(JSON.stringify(plan))}\n</plan>\n`)
+        .join("") + boardBlock(input.plans.at(-1)?.[1], input.executed),
+    executed: stepLines(input.executed),
+  }).concat(input.retry ? RETRY : "")
+}
+
+function boardBlock(plan: Plan | undefined, executed: ReadonlyArray<ReviewedStep>) {
+  if (!plan || plan.steps.length === 0) return ""
+  return `<board>\nThe last plan's steps, checked by the plugin against the commands that really ran (done = its verify ran and passed):\n${boardText(progress(plan, executed))}\n</board>\n`
+}
+
+// What the smaller model ran, newest last, each with its real output, for the expert to judge or to correct.
+function stepLines(executed: ReadonlyArray<ReviewedStep>) {
+  const steps = executed.slice(-REVIEW_STEPS)
+  return [
+    ...(executed.length > steps.length ? [`[${executed.length - steps.length} earlier steps omitted]`] : []),
+    ...steps.map((step, index) =>
+      [
+        `${index + 1}. [${step.ok ? "ok" : "FAILED"}] (${step.actor}) ${escape(step.summary)}`,
+        ...(step.output.trim() ? [escape(tail(step.output.trim(), REVIEW_OUTPUT_LINES)).replace(/^/gm, "   ")] : []),
+      ].join("\n"),
+    ),
+  ].join("\n")
 }
 
 export function prompt(input: {
@@ -108,6 +147,12 @@ export function prompt(input: {
   readonly context?: string
   readonly previous?: Plan
   readonly failed?: FailedStep
+  /** What the smaller model already ran this turn, which the plugin attaches itself. */
+  readonly tried?: ReadonlyArray<ReviewedStep>
+  /** The whole chat so far, from HybridTranscript, so the expert sees what the user wants and what happened. */
+  readonly conversation?: string
+  /** When this message follows earlier work: what the user asked then, what was run, and what the user says now. */
+  readonly earlier?: { readonly prompt: string; readonly request: string; readonly steps: ReadonlyArray<ReviewedStep> }
   readonly retry?: boolean
 }) {
   return render(EXPERT, {
@@ -124,25 +169,134 @@ export function prompt(input: {
     failed: input.failed
       ? `<failed_step id="${escape(input.failed.id)}">\n<command>${escape(input.failed.command)}</command>\n<output>\n${escape(input.failed.output)}\n</output>\n</failed_step>\n`
       : "",
-  }).concat(input.retry ? "\nYour previous reply was not valid JSON. Reply with the JSON object only." : "")
+    conversation: input.conversation ? `<conversation>\n${escape(input.conversation)}\n</conversation>\n` : "",
+    tried: input.tried?.length ? `<tried>\n${stepLines(input.tried)}\n</tried>\n` : "",
+    earlier: input.earlier
+      ? `<previous_attempt request="${escape(input.earlier.prompt)}">\n${stepLines(input.earlier.steps)}\n</previous_attempt>\n<user_request>\n${escape(input.earlier.request)}\n</user_request>\n`
+      : "",
+  }).concat(input.retry ? RETRY : "")
 }
 
 /** The plan as the session's model reads it: numbered steps it can execute one at a time. */
 export function format(planID: string, plan: Plan) {
+  // A check of a draft answer may need no step: then the verdict is all there is to follow.
+  const research = plan.research ?? []
+  if (plan.steps.length === 0 && research.length > 0)
+    return [
+      `Expert ${planID}: ${plan.summary}`,
+      "The expert needs these facts before it can plan:",
+      ...research.map((item) => `- ${item}`),
+      `Look them up now with your tools (a web search or fetch tool if you have one, otherwise read files or run a command). Then call ask_expert again with plan_id "${planID}" and put what you found in context.`,
+    ].join("\n")
+  if (plan.impossible)
+    return [
+      `Expert ${planID}: ${plan.summary}`,
+      ...(plan.diagnosis ? [`Why: ${plan.diagnosis}`] : []),
+      "The expert says this cannot be done here. Do not try workarounds: tell the user plainly why, and what they could do instead.",
+    ].join("\n")
+  if (plan.steps.length === 0)
+    return [
+      `Expert answer ${planID}: ${plan.summary}`,
+      ...(plan.diagnosis ? [`What went wrong: ${plan.diagnosis}`] : []),
+      ...(plan.needs_user.length ? ["Needs the user:", ...plan.needs_user.map((item) => `- ${item}`)] : []),
+      "No steps are needed. Give the user an answer that agrees with this, and correct your draft where it differs.",
+    ].join("\n")
   return [
     `Expert plan ${planID}: ${plan.summary}`,
+    ...(plan.diagnosis ? [`What went wrong: ${plan.diagnosis}`] : []),
     ...(plan.assumptions.length ? ["Assumptions:", ...plan.assumptions.map((item) => `- ${item}`)] : []),
-    "Steps:",
+    ...(research.length
+      ? [
+          "Look these up first (web search or fetch, or read files); they may change a step:",
+          ...research.map((item) => `- ${item}`),
+        ]
+      : []),
+    "Steps (each is a subtask; the plugin tracks them and the task is done only when every verify has passed):",
     ...plan.steps.flatMap((step, index) => [
       `${index + 1}. [${step.id}] ${step.goal}`,
       ...(step.command ? [`   command: ${step.command}`] : []),
       ...(step.verify ? [`   verify: ${step.verify}`] : []),
       ...(step.expect ? [`   expect: ${step.expect}`] : []),
       ...(step.on_fail ? [`   if it fails: ${step.on_fail}`] : []),
+      ...(needsAdmin(step)
+        ? ["   needs admin: run this command with the run_as_admin tool (it asks the user first), not with shell"]
+        : []),
     ]),
     ...(plan.needs_user.length ? ["Needs the user:", ...plan.needs_user.map((item) => `- ${item}`)] : []),
-    `Run each step yourself and check its verify output. If a step fails twice, call ask_expert with plan_id "${planID}" and failed_step.`,
+    `Follow this plan exactly: run the steps in order, with each command as written. Do not swap in a command of your own, add flags or rewrite paths. Run each verify and read its real output. If a step fails, call ask_expert with plan_id "${planID}" and failed_step; the steps you already ran are sent for you.`,
   ].join("\n")
+}
+
+// Case, slashes, quotes and spacing differ between a plan and what a model types, so only the words are compared.
+const normalize = (text: string) =>
+  text.toLowerCase().replaceAll("\\", "/").replace(/["']/g, "").replace(/\s+/g, " ").trim().replace(/^& /, "")
+
+const sameCommand = (ran: string, planned: string | undefined) => {
+  if (!planned) return false
+  const left = normalize(ran)
+  const right = normalize(planned)
+  return left.length >= 4 && right.length >= 4 && (left.includes(right) || right.includes(left))
+}
+
+/**
+ * Whether a command the smaller model just ran is one the plan gave (as a step or as its verify), and the first step it
+ * has not run yet, which is what it should do next. `ran` is the shell commands of the turn before this one.
+ */
+export function followPlan(plan: Plan, ran: ReadonlyArray<string>, command: string) {
+  return {
+    onPlan: plan.steps.some((step) => sameCommand(command, step.command) || sameCommand(command, step.verify)),
+    next: plan.steps.find((step) => step.command && !ran.some((item) => sameCommand(item, step.command))),
+  }
+}
+
+export type Status = "done" | "unverified" | "failed" | "pending"
+
+export interface Progress {
+  readonly step: Step
+  readonly status: Status
+}
+
+/**
+ * Where each step of the plan stands, from the commands that really ran: a step is done only when its command ran and its
+ * verify then passed, so a reply that says "done" counts for nothing here. Steps without a command or a verify cannot be
+ * checked by a machine, so they are not held against the model.
+ */
+export function progress(
+  plan: Plan,
+  executed: ReadonlyArray<{ readonly tool?: string; readonly summary: string; readonly ok: boolean }>,
+) {
+  const shell = executed.filter((item) => item.tool === undefined || item.tool === "shell")
+  const runs = (planned: string | undefined) =>
+    shell.flatMap((item, index) => (sameCommand(item.summary, planned) ? [{ index, ok: item.ok }] : []))
+  return plan.steps.map((step): Progress => {
+    const done = runs(step.command)
+    const firstOk = done.find((item) => item.ok)
+    if (step.command && !firstOk) return { step, status: done.length > 0 ? "failed" : "pending" }
+    if (!step.verify || unrunnable(step.verify)) return { step, status: "done" }
+    const checks = runs(step.verify).filter((item) => item.index > (firstOk?.index ?? -1))
+    if (checks.some((item) => item.ok)) return { step, status: "done" }
+    return { step, status: checks.length > 0 ? "failed" : "unverified" }
+  })
+}
+
+// A verify such as "exit 0" or "no error" is a wish and not a command, so there is nothing to wait for.
+const unrunnable = (verify: string) => !/[A-Za-z]{3,}/.test(verify) || /^\s*exit\b[\s\d]*$/i.test(verify)
+
+/** Whether a step needs administrator rights: the plan says so, or its command saves a machine-level variable or PATH. */
+export function needsAdmin(step: Step) {
+  return (
+    step.admin === true ||
+    [
+      /SetEnvironmentVariable\s*\([^)]*['"]machine['"]\s*\)/i,
+      /SetEnvironmentVariable\s*\(\s*['"]path['"]/i,
+      /\bsetx(?:\.exe)?\s+(?:\/m\s+)?['"]?path\b/i,
+      /\bsetx(?:\.exe)?\b[^\n]*\s\/m\b/i,
+    ].some((pattern) => pattern.test(step.command ?? ""))
+  )
+}
+
+export function boardText(items: ReadonlyArray<Progress>) {
+  return items.map((item, index) => `${index + 1}. [${item.status}] ${item.step.id}: ${item.step.goal}`).join("\n")
 }
 
 const SECRETS: ReadonlyArray<readonly [RegExp, string]> = [

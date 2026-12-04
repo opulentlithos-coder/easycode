@@ -85,7 +85,7 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       .pipe(optional)
       .annotate({
         description:
-          'When the expert reviews a finished turn from its real tool output: "consulted" after turns that asked it or delegated, "always" after every turn that ran tools, "off" never. Its verdict decides whether the turn counts as a success, and its lessons are added to the learned skill. Defaults to "consulted".',
+          'When the expert reviews a finished turn from its real tool output: "consulted" after turns that asked it, delegated or had a failed step, "always" after every turn, "off" never. Its verdict decides whether the turn counts as a success, and its lessons are added to the learned skill. When the verdict is not success, the model is sent back once to finish the work. Defaults to "always".',
       }),
     human_feedback: Schema.Literals(["off", "manual", "learned", "always"])
       .pipe(optional)

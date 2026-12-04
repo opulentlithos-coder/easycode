@@ -5,6 +5,7 @@ import { define } from "@opencode/plugin/effect/plugin"
 import type { Entry } from "@opencode/schema/config"
 import type { ConfigModel } from "@opencode/schema/config/model"
 import { Model } from "@opencode/schema/model"
+import type { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { Tool } from "@opencode/schema/tool"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -15,17 +16,22 @@ import os from "os"
 import path from "path"
 import { Config } from "../config.js"
 import { Flag } from "../flag.js"
-import { AbsolutePath } from "../schema.js"
-import { Skill } from "../skill.js"
+import { HybridAdmin } from "./hybrid/admin.js"
 import { HybridExpert } from "./hybrid/expert.js"
 import { HybridLearned } from "./hybrid/learned.js"
 import { HybridTrace } from "./hybrid/trace.js"
+import { HybridTranscript } from "./hybrid/transcript.js"
 import LOCAL from "./hybrid/local.txt"
 
 export const TOOL = "ask_expert"
 const DAY = 24 * 60 * 60 * 1000
 const CACHE_TTL = 30 * DAY
 const CONTEXT_LIMIT = 4_000
+const MAX_NUDGES = 3
+const MAX_EMPTY_REPLIES = 2
+const MAX_CONTINUES = 3
+const MAX_DRIVES = 8
+const MAX_REPEATS = 3
 const PLAN_PREFIX = "plan:"
 const CACHE_PREFIX = "cache:"
 const TRACE_PREFIX = "trace:"
@@ -41,11 +47,13 @@ const COMMAND_RATINGS: Record<string, HybridLearned.Rating | undefined> = {
 }
 
 const Input = Schema.Struct({
-  question: Schema.String.annotate({
-    description: "What you need to know, such as the task you can't do yet or the exact commands you are missing.",
+  question: Schema.optionalKey(Schema.String).annotate({
+    description:
+      "What you need to know, such as the task you can't do yet, the exact commands you are missing, or how to get past a failure. Defaults to the user's task.",
   }),
   context: Schema.optionalKey(Schema.String).annotate({
-    description: "Short relevant context: an error message, log excerpt or file snippet. Keep it under ~2000 characters.",
+    description:
+      "Short relevant context: an error message, log excerpt or file snippet. Keep it under ~2000 characters.",
   }),
   plan_id: Schema.optionalKey(Schema.String).annotate({
     description: "The plan_id of an earlier expert plan, when asking a follow-up about it.",
@@ -57,6 +65,18 @@ const Input = Schema.Struct({
       output: Schema.String.annotate({ description: "Its output, ideally the last lines with the error." }),
     }),
   ).annotate({ description: "The step of plan_id that failed, with the command and its output." }),
+})
+
+export const ADMIN_TOOL = "run_as_admin"
+
+const AdminInput = Schema.Struct({
+  command: Schema.String.annotate({
+    description:
+      "The PowerShell commands to run with administrator rights, as the expert's step wrote them. Several commands may be on separate lines.",
+  }),
+  reason: Schema.String.annotate({
+    description: "One plain sentence for the user: what this changes and why it needs administrator rights.",
+  }),
 })
 
 const StoredPlan = Schema.Struct({ plan: HybridExpert.Plan, question: Schema.String, at: Schema.Finite })
@@ -78,6 +98,24 @@ interface Turn {
   reminder?: string
   skill?: string
   injected: boolean
+  /** The local model was asked once to check its work against the request. */
+  checked: boolean
+  /** How often it was told to get back to the expert's plan. */
+  nudges: number
+  /** How often it was asked to answer again after an empty reply. */
+  emptyReplies: number
+  /** How often it was sent back to the expert's plan because steps were not done and verified. */
+  drives: number
+  /** Commands that were run over and over, and already reported. */
+  looped: Set<string>
+  /** How often it was sent back to finish work that the expert's review did not call done. */
+  continues: number
+  /** The expert's review said the goal cannot be reached, and the model was asked to tell the user why and what else to do. */
+  explained: boolean
+  /** The expert's latest review of this turn. */
+  verdict?: HybridExpert.Review
+  /** The earlier turn this message follows, when that one ran steps. */
+  previous?: SessionState["previous"]
   delegated: boolean
   finished: boolean
 }
@@ -89,6 +127,8 @@ interface SessionState {
   parent?: string
   /** The last finished turn, which the user's rating applies to. */
   last?: { readonly turnID: string; readonly skill?: string; asked: boolean }
+  /** What the last turn that ran steps tried, so a follow-up that disputes the result is not answered the same way. */
+  previous?: { readonly prompt: string; readonly steps: Turn["executed"] }
 }
 
 export const Plugin = define({
@@ -129,23 +169,23 @@ export const Plugin = define({
 
     // A session's own /hybrid-trace choice, then a delegate parent's, then OPENCODE_HYBRID_TRACE, then config.
     // Annotated because it recurses into a delegate's parent.
-    const levelOf: (sessionID: string) => Effect.Effect<HybridTrace.Level> = Effect.fn("HybridPlugin.levelOf")(function* (
-      sessionID: string,
-    ) {
-      const cached = levels.get(sessionID)
-      if (cached) return cached
-      const own = yield* ctx.storage.get(TRACE_PREFIX + sessionID)
-      const parent = sessions.get(sessionID)?.parent
-      const inherited = parent ? yield* levelOf(parent) : undefined
-      const level = HybridTrace.resolve(
-        own,
-        inherited === "off" ? undefined : inherited,
-        process.env.OPENCODE_HYBRID_TRACE,
-        (yield* settings).trace,
-      )
-      levels.set(sessionID, level)
-      return level
-    })
+    const levelOf: (sessionID: string) => Effect.Effect<HybridTrace.Level> = Effect.fn("HybridPlugin.levelOf")(
+      function* (sessionID: string) {
+        const cached = levels.get(sessionID)
+        if (cached) return cached
+        const own = yield* ctx.storage.get(TRACE_PREFIX + sessionID)
+        const parent = sessions.get(sessionID)?.parent
+        const inherited = parent ? yield* levelOf(parent) : undefined
+        const level = HybridTrace.resolve(
+          own,
+          inherited === "off" ? undefined : inherited,
+          process.env.OPENCODE_HYBRID_TRACE,
+          (yield* settings).trace,
+        )
+        levels.set(sessionID, level)
+        return level
+      },
+    )
     const emit = (event: HybridTrace.Event) =>
       levelOf(event.sessionID).pipe(
         Effect.flatMap((level) => trace.record(level, event)),
@@ -156,27 +196,13 @@ export const Plugin = define({
       Effect.map((items) => items.forEach((meta) => learned.set(meta.id, meta))),
       Effect.catchCause((cause) => Effect.logWarning("failed to load learned skills", { cause })),
     )
-    yield* ctx.skill.transform((editor) => {
-      learned.forEach((meta) => {
-        if (meta.status === "retired") return
-        editor.add(
-          Skill.Info.make({
-            id: Skill.ID.make(`learned-${meta.id}`),
-            name: Skill.Name.make(meta.name),
-            description: meta.description,
-            path: AbsolutePath.make(path.join(initial.skillsDirectory, meta.id, "SKILL.md")),
-            content: HybridLearned.markdown(meta),
-          }),
-        )
-      })
-    })
-
+    // Learned skills are not added to the session's skill list: a small model reads the names there as tools and calls
+    // them, which does not exist and leaves it with an empty reply. The plugin gives the model the matching skill itself.
     const save = Effect.fn("HybridPlugin.save")(function* (meta: HybridLearned.Meta) {
       const directory = path.join(initial.skillsDirectory, meta.id)
       yield* fs.writeWithDirs(path.join(directory, "SKILL.md"), HybridLearned.markdown(meta))
       yield* fs.writeJson(path.join(directory, "hybrid.json"), meta)
       learned.set(meta.id, meta)
-      yield* ctx.skill.reload()
       return path.join(directory, "SKILL.md")
     })
 
@@ -208,6 +234,15 @@ export const Plugin = define({
         const found = HybridLearned.match(event.prompt.text, env, learned.values())
         const skill = found?.best?.skill
         const now = yield* Clock.currentTimeMillis
+        const previous = state(event.sessionID).previous
+        const messages = yield* ctx.session.context({ sessionID: event.sessionID }).pipe(Effect.orElseSucceed(() => []))
+        const unhappy = HybridTranscript.followUp(messages, event.prompt.text)
+        const reminders = [
+          skill?.executor === "expert" && current.delegateAgent
+            ? `The learned skill "${skill.name}" records that the local model could not finish this task. Hand it to the "${current.delegateAgent}" subagent with the subagent tool, including the skill's steps.`
+            : undefined,
+          unhappy ? unhappyReminder(unhappy, event.prompt.text) : previous ? followUpReminder(previous) : undefined,
+        ].filter((item): item is string => item !== undefined)
         state(event.sessionID).turn = {
           id: event.messageID,
           prompt: event.prompt.text,
@@ -220,14 +255,18 @@ export const Plugin = define({
           consecutive: 0,
           executedAtLastConsult: 0,
           injected: false,
+          checked: false,
+          nudges: 0,
+          emptyReplies: 0,
+          drives: 0,
+          looped: new Set(),
+          continues: 0,
+          explained: false,
           delegated: false,
           finished: false,
           ...(skill ? { skill: skill.id } : {}),
-          ...(skill?.executor === "expert" && current.delegateAgent
-            ? {
-                reminder: `The learned skill "${skill.name}" records that the local model could not finish this task. Hand it to the "${current.delegateAgent}" subagent with the subagent tool, including the skill's steps.`,
-              }
-            : {}),
+          ...(previous ? { previous } : {}),
+          ...(reminders.length > 0 ? { reminder: reminders.join("\n") } : {}),
         }
         const turnID = event.messageID
         yield* emit({
@@ -244,6 +283,14 @@ export const Plugin = define({
           type: "skill.searched",
           data: { candidates: found?.candidates ?? [], chosen: skill?.id ?? null, os: env.os },
         })
+        if (unhappy)
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID,
+            actor: "plugin",
+            type: "user.unsatisfied",
+            data: { kind: unhappy.kind, asked: unhappy.asked, answered: unhappy.answered },
+          })
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("hybrid turn start failed", { cause }))),
     )
 
@@ -268,7 +315,13 @@ export const Plugin = define({
                   : "",
               }),
               ...(skill
-                ? ["", `<learned_skill id="${skill.id}">`, HybridLearned.markdown(skill), "</learned_skill>"]
+                ? [
+                    "",
+                    "A learned skill is a written guide, not a tool, so never call it by its name. Run its Steps yourself, in order, with your tools.",
+                    `<learned_skill id="${skill.id}">`,
+                    HybridLearned.markdown(skill),
+                    "</learned_skill>",
+                  ]
                 : []),
             ].join("\n"),
           ),
@@ -312,36 +365,54 @@ export const Plugin = define({
       return result.text
     })
 
+    // The whole chat of the session, read from its stored messages so that it includes the model's last answer. Empty
+    // when it can't be read: the expert then works from the rest of what it is sent.
+    const conversationOf = Effect.fn("HybridPlugin.conversationOf")(function* (sessionID: Session.ID) {
+      const messages = yield* ctx.session.context({ sessionID }).pipe(Effect.orElseSucceed(() => []))
+      return HybridExpert.redact(HybridTranscript.render(messages), global.home)
+    })
+
     // The expert judges a finished turn from its real tool output; undefined when it can't.
     const review = Effect.fn("HybridPlugin.review")(function* (
-      sessionID: string,
+      sessionID: Session.ID,
       turn: Turn,
       expert: NonNullable<Settings["expert"]>,
     ) {
       const model = modelRef(expert)
       const started = yield* Clock.currentTimeMillis
-      const text = yield* ask(
-        HybridExpert.reviewPrompt({
-          environment: environment(),
-          task: HybridExpert.redact(turn.prompt, global.home),
-          plans: Array.from(turn.plans.entries()),
-          executed: turn.executed.map((item) => ({ ...item, summary: HybridExpert.redact(item.summary, global.home) })),
-        }),
-        model,
-      ).pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : emit({
-                sessionID,
-                turnID: turn.id,
-                actor: "expert",
-                type: "expert.review_failed",
-                data: { model: `${model.providerID}/${model.id}`, error: Cause.pretty(cause).slice(0, 500) },
-              }).pipe(Effect.as(undefined)),
-        ),
-      )
-      if (text === undefined) return undefined
+      const conversation = yield* conversationOf(sessionID)
+      const askReview = (retry: boolean) =>
+        ask(
+          HybridExpert.reviewPrompt({
+            environment: environment(),
+            task: HybridExpert.redact(turn.prompt, global.home),
+            plans: Array.from(turn.plans.entries()),
+            executed: turn.executed.map((item) => ({
+              ...item,
+              summary: HybridExpert.redact(item.summary, global.home),
+            })),
+            conversation,
+            retry,
+          }),
+          model,
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : emit({
+                  sessionID,
+                  turnID: turn.id,
+                  actor: "expert",
+                  type: "expert.review_failed",
+                  data: { model: `${model.providerID}/${model.id}`, error: Cause.pretty(cause).slice(0, 500) },
+                }).pipe(Effect.as(undefined)),
+          ),
+        )
+      const first = yield* askReview(false)
+      if (first === undefined) return undefined
+      // Like a plan, a review that is not valid JSON is asked for once more.
+      const retried = HybridExpert.parseReview(first) === undefined
+      const text = retried ? ((yield* askReview(true)) ?? first) : first
       const parsed = HybridExpert.parseReview(text)
       yield* emit({
         sessionID,
@@ -352,10 +423,14 @@ export const Plugin = define({
         data: {
           model: `${model.providerID}/${model.id}`,
           parse_ok: Boolean(parsed),
+          retried,
           verdict: parsed?.verdict ?? null,
           score: parsed?.score ?? null,
           reason: parsed?.reason ?? null,
           lessons: parsed?.lessons ?? [],
+          feasibility: parsed?.feasibility ?? null,
+          direction: parsed?.direction ?? null,
+          alternatives: parsed?.alternatives ?? [],
           text: parsed ? null : text,
         },
       })
@@ -394,136 +469,231 @@ export const Plugin = define({
       return { skill: next }
     })
 
+    // The expert consult, shared by the ask_expert tool and by the plugin when it asks on the model's behalf.
+    const consult = (sessionID: Session.ID, messageID: SessionMessage.ID, input: typeof Input.Type) =>
+      Effect.gen(function* () {
+        const current = yield* settings
+        if (!current.expert)
+          return yield* new Tool.Error({ message: "No expert model is configured: set experimental.hybrid.expert." })
+        const session = state(sessionID)
+        const turn = turnOf(sessionID)
+        const turnID = turn?.id ?? messageID
+        if ((turn?.consults ?? 0) >= current.perTurn || session.consults >= current.perSession) {
+          yield* emit({
+            sessionID: sessionID,
+            turnID,
+            actor: "plugin",
+            type: "budget.exceeded",
+            data: {
+              turn: turn?.consults ?? 0,
+              session: session.consults,
+              per_turn: current.perTurn,
+              per_session: current.perSession,
+            },
+          })
+          return {
+            content: `The expert consult budget is used up (${current.perTurn} per turn, ${current.perSession} per session). Continue with what you know, ${current.delegateAgent ? `hand the task to the "${current.delegateAgent}" subagent, ` : ""}or tell the user what is blocking you.`,
+            metadata: { budget: "exceeded" },
+          }
+        }
+
+        const env = environment()
+        const question = HybridExpert.redact(input.question ?? turn?.prompt ?? "What should I do next?", global.home)
+        // The plugin sends what the local model already ran and what failed, so the expert need not rely on the
+        // small model to retell it.
+        const tried = (turn?.executed ?? []).map((item) => ({
+          ...item,
+          summary: HybridExpert.redact(item.summary, global.home),
+        }))
+        // A message that follows earlier work may dispute its result, so the expert also gets what was tried then and
+        // what the user said now.
+        const conversation = yield* conversationOf(sessionID)
+        const earlier = turn?.previous
+          ? {
+              prompt: HybridExpert.redact(turn.previous.prompt, global.home),
+              request: HybridExpert.redact(turn.prompt, global.home),
+              steps: turn.previous.steps.map((item) => ({
+                ...item,
+                summary: HybridExpert.redact(item.summary, global.home),
+              })),
+            }
+          : undefined
+        const extra = input.context
+          ? HybridExpert.redact(input.context, global.home).slice(0, CONTEXT_LIMIT)
+          : undefined
+        const previous = input.plan_id
+          ? (turn?.plans.get(input.plan_id) ?? (yield* readPlan(input.plan_id)))
+          : undefined
+        const failed = input.failed_step
+          ? {
+              id: input.failed_step.id,
+              command: HybridExpert.redact(input.failed_step.command, global.home),
+              output: HybridExpert.tail(HybridExpert.redact(input.failed_step.output, global.home)),
+            }
+          : undefined
+        const model = modelRef(current.expert)
+        const key =
+          previous || failed || earlier || tried.some((item) => !item.ok)
+            ? undefined
+            : createHash("sha256")
+                .update(JSON.stringify([question.trim().toLowerCase(), env.os, env.shell, model.providerID, model.id]))
+                .digest("hex")
+                .slice(0, 32)
+        const started = yield* Clock.currentTimeMillis
+        const cached = key ? yield* readCache(key, started) : undefined
+
+        yield* emit({
+          sessionID: sessionID,
+          turnID,
+          actor: "local",
+          type: "expert.asked",
+          data: {
+            question,
+            context: extra ?? null,
+            plan_id: input.plan_id ?? null,
+            failed_step: failed ?? null,
+            follow_up: Boolean(previous || failed),
+            tried: tried.length,
+            follows_earlier_turn: Boolean(earlier),
+            conversation_chars: conversation.length,
+            conversation: conversation || null,
+            cache_hit: Boolean(cached),
+            env,
+            budget_left: {
+              turn: current.perTurn - (turn?.consults ?? 0) - 1,
+              session: current.perSession - session.consults - 1,
+            },
+          },
+        })
+
+        const answered = cached
+          ? { planID: cached.planID, plan: cached.plan, text: undefined, retried: false }
+          : yield* Effect.gen(function* () {
+              const request = {
+                environment: env,
+                question,
+                context: extra,
+                previous,
+                failed,
+                tried,
+                earlier,
+                conversation,
+              }
+              const first = yield* ask(HybridExpert.prompt(request), model)
+              const parsed = HybridExpert.parse(first)
+              if (parsed) return { planID: newPlanID(), plan: parsed, text: first, retried: false }
+              const second = yield* ask(HybridExpert.prompt({ ...request, retry: true }), model)
+              const reparsed = HybridExpert.parse(second)
+              return { planID: newPlanID(), plan: reparsed, text: second, retried: true }
+            })
+        const finished = yield* Clock.currentTimeMillis
+
+        session.consults++
+        if (turn) {
+          turn.consults++
+          turn.executedAtLastConsult = turn.executed.length
+          turn.failures.clear()
+          turn.consecutive = 0
+          turn.reminder = undefined
+          if (answered.plan) {
+            turn.plans.set(answered.planID, answered.plan)
+            turn.summaries.push(answered.plan.summary)
+          }
+        }
+        if (answered.plan && !cached)
+          yield* ctx.storage.set(PLAN_PREFIX + answered.planID, { plan: answered.plan, question, at: finished })
+        if (answered.plan && key && !cached)
+          yield* ctx.storage.set(CACHE_PREFIX + key, { planID: answered.planID, plan: answered.plan, at: finished })
+
+        yield* emit({
+          sessionID: sessionID,
+          turnID,
+          actor: "expert",
+          type: "expert.answered",
+          durationMs: finished - started,
+          data: {
+            plan_id: answered.planID,
+            model: `${model.providerID}/${model.id}`,
+            parse_ok: Boolean(answered.plan),
+            retried: answered.retried,
+            cached: Boolean(cached),
+            steps: answered.plan?.steps.length ?? 0,
+            summary: answered.plan?.summary ?? null,
+            plan: answered.plan ?? null,
+            text: answered.plan ? null : (answered.text ?? null),
+          },
+        })
+
+        if (!answered.plan)
+          return {
+            content: `Expert answer (not structured; plan_id ${answered.planID}):\n${answered.text ?? ""}`,
+            metadata: { plan_id: answered.planID, structured: false },
+          }
+        return {
+          content: HybridExpert.format(answered.planID, answered.plan),
+          metadata: { plan_id: answered.planID, cached: Boolean(cached), steps: answered.plan.steps.length },
+        }
+      })
+
     yield* ctx.tool.transform((editor) => {
       editor.add({
         name: TOOL,
         description:
-          "Ask a larger expert model how to do something you are unsure about, before guessing. It cannot run anything: it returns a step-by-step plan with exact commands for this machine, verify commands and pitfalls, which you then execute yourself with your own tools. When a step of the plan fails, call it again with plan_id and failed_step.",
+          "Ask a larger expert model how to do something you are unsure about, before guessing. It cannot run anything: it returns a step-by-step plan with exact commands for this machine, verify commands and pitfalls, which you then execute yourself with your own tools. When a step of the plan fails, call it again with plan_id and failed_step; the steps you already ran are attached for you. Use it also to check a draft answer before you give it: put the draft in context and ask whether it is correct and complete.",
         input: Input,
+        options: { codemode: false },
+        execute: (input, context) => consult(context.sessionID, context.messageID, input),
+      })
+      // Windows only: elsewhere the model tells the user the command to run with sudo.
+      if (process.platform !== "win32") return
+      editor.add({
+        name: ADMIN_TOOL,
+        description:
+          "Run PowerShell commands with administrator rights, for a step that needs them: a machine-level PATH or environment variable, an all-users install, a service. Use it only for that, after the expert's plan says so. The user is asked to allow it first, and Windows then shows its own prompt; if they refuse, it does not run. The saved PATH is backed up before and put back if the command leaves it empty. Give the command exactly as the plan wrote it and say in reason what it changes. It returns the real output and exit code.",
+        input: AdminInput,
         options: { codemode: false },
         execute: (input, context) =>
           Effect.gen(function* () {
-            const current = yield* settings
-            if (!current.expert)
-              return yield* new Tool.Error({ message: "No expert model is configured: set experimental.hybrid.expert." })
-            const session = state(context.sessionID)
-            const turn = turnOf(context.sessionID)
-            const turnID = turn?.id ?? context.messageID
-            if ((turn?.consults ?? 0) >= current.perTurn || session.consults >= current.perSession) {
-              yield* emit({
-                sessionID: context.sessionID,
-                turnID,
-                actor: "plugin",
-                type: "budget.exceeded",
-                data: { turn: turn?.consults ?? 0, session: session.consults, per_turn: current.perTurn, per_session: current.perSession },
-              })
-              return {
-                content: `The expert consult budget is used up (${current.perTurn} per turn, ${current.perSession} per session). Continue with what you know, ${current.delegateAgent ? `hand the task to the "${current.delegateAgent}" subagent, ` : ""}or tell the user what is blocking you.`,
-                metadata: { budget: "exceeded" },
-              }
-            }
-
-            const env = environment()
-            const question = HybridExpert.redact(input.question, global.home)
-            const extra = input.context
-              ? HybridExpert.redact(input.context, global.home).slice(0, CONTEXT_LIMIT)
-              : undefined
-            const previous = input.plan_id
-              ? (turn?.plans.get(input.plan_id) ?? (yield* readPlan(input.plan_id)))
-              : undefined
-            const failed = input.failed_step
-              ? {
-                  id: input.failed_step.id,
-                  command: HybridExpert.redact(input.failed_step.command, global.home),
-                  output: HybridExpert.tail(HybridExpert.redact(input.failed_step.output, global.home)),
-                }
-              : undefined
-            const model = modelRef(current.expert)
-            const key =
-              previous || failed
-                ? undefined
-                : createHash("sha256")
-                    .update(JSON.stringify([question.trim().toLowerCase(), env.os, env.shell, model.providerID, model.id]))
-                    .digest("hex")
-                    .slice(0, 32)
+            const turnID = turnOf(context.sessionID)?.id ?? context.messageID
+            // The user's own answer, in the permission prompt, comes before anything is started.
+            yield* ctx.permission.assert({
+              sessionID: context.sessionID,
+              agent: context.agent,
+              source: { type: "tool", messageID: context.messageID, id: context.id },
+              action: ADMIN_TOOL,
+              resources: [input.command],
+              metadata: { reason: input.reason, command: input.command },
+            })
             const started = yield* Clock.currentTimeMillis
-            const cached = key ? yield* readCache(key, started) : undefined
-
+            const directory = path.join(os.tmpdir(), `hybrid-admin-${started}`)
             yield* emit({
               sessionID: context.sessionID,
               turnID,
               actor: "local",
-              type: "expert.asked",
-              data: {
-                question,
-                context: extra ?? null,
-                plan_id: input.plan_id ?? null,
-                failed_step: failed ?? null,
-                follow_up: Boolean(previous || failed),
-                cache_hit: Boolean(cached),
-                env,
-                budget_left: { turn: current.perTurn - (turn?.consults ?? 0) - 1, session: current.perSession - session.consults - 1 },
-              },
+              type: "admin.requested",
+              data: { command: HybridExpert.redact(input.command, global.home), reason: input.reason },
             })
-
-            const answered = cached
-              ? { planID: cached.planID, plan: cached.plan, text: undefined, retried: false }
-              : yield* Effect.gen(function* () {
-                  const request = { environment: env, question, context: extra, previous, failed }
-                  const first = yield* ask(HybridExpert.prompt(request), model)
-                  const parsed = HybridExpert.parse(first)
-                  if (parsed) return { planID: newPlanID(), plan: parsed, text: first, retried: false }
-                  const second = yield* ask(HybridExpert.prompt({ ...request, retry: true }), model)
-                  const reparsed = HybridExpert.parse(second)
-                  return { planID: newPlanID(), plan: reparsed, text: second, retried: true }
-                })
-            const finished = yield* Clock.currentTimeMillis
-
-            session.consults++
-            if (turn) {
-              turn.consults++
-              turn.executedAtLastConsult = turn.executed.length
-              turn.failures.clear()
-              turn.consecutive = 0
-              turn.reminder = undefined
-              if (answered.plan) {
-                turn.plans.set(answered.planID, answered.plan)
-                turn.summaries.push(answered.plan.summary)
-              }
-            }
-            if (answered.plan && !cached)
-              yield* ctx.storage.set(PLAN_PREFIX + answered.planID, { plan: answered.plan, question, at: finished })
-            if (answered.plan && key && !cached)
-              yield* ctx.storage.set(CACHE_PREFIX + key, { planID: answered.planID, plan: answered.plan, at: finished })
-
+            const result = yield* Effect.promise(() => HybridAdmin.run(input.command, directory))
             yield* emit({
               sessionID: context.sessionID,
               turnID,
-              actor: "expert",
-              type: "expert.answered",
-              durationMs: finished - started,
+              actor: "plugin",
+              type: "admin.finished",
+              durationMs: (yield* Clock.currentTimeMillis) - started,
               data: {
-                plan_id: answered.planID,
-                model: `${model.providerID}/${model.id}`,
-                parse_ok: Boolean(answered.plan),
-                retried: answered.retried,
-                cached: Boolean(cached),
-                steps: answered.plan?.steps.length ?? 0,
-                summary: answered.plan?.summary ?? null,
-                plan: answered.plan ?? null,
-                text: answered.plan ? null : (answered.text ?? null),
+                status: result.status,
+                exit_code: result.exitCode,
+                output: HybridExpert.redact(result.output, global.home),
+                directory,
               },
             })
-
-            if (!answered.plan)
-              return {
-                content: `Expert answer (not structured; plan_id ${answered.planID}):\n${answered.text ?? ""}`,
-                metadata: { plan_id: answered.planID, structured: false },
-              }
-            return {
-              content: HybridExpert.format(answered.planID, answered.plan),
-              metadata: { plan_id: answered.planID, cached: Boolean(cached), steps: answered.plan.steps.length },
-            }
+            if (result.status === "declined")
+              return yield* new Tool.Error({
+                message: `The administrator prompt was refused or did not finish, so nothing ran. Tell the user what has to be done and the exact command to run in an administrator terminal.${result.output ? ` (${result.output.slice(0, 300)})` : ""}`,
+              })
+            const text = `exit code ${result.exitCode}\n${HybridExpert.tail(result.output, 60)}\nBackups of the PATH: ${directory}`
+            if (result.status === "failed") return yield* new Tool.Error({ message: text })
+            return { content: text, metadata: { exit_code: result.exitCode, directory } }
           }),
       })
     })
@@ -535,6 +705,24 @@ export const Plugin = define({
       const cached = Option.getOrUndefined(decodeCachedAnswer(yield* ctx.storage.get(CACHE_PREFIX + key)))
       return cached && now - cached.at < CACHE_TTL ? cached : undefined
     })
+
+    // A saved PATH is rewritten whole, so one wrong value (an empty variable, a literal `$p`) wipes it for every program.
+    // A small model did exactly that, so such a command is refused and the user gets the command to run themselves.
+    yield* ctx.tool.hook("execute.before", (event) =>
+      Effect.gen(function* () {
+        const command = commandOf(event.input)
+        // The admin tool backs up the PATH and restores it when it comes out empty, and asks the user first.
+        if (event.tool === ADMIN_TOOL || command === undefined || !pathWrite(command)) return
+        yield* emit({
+          sessionID: event.sessionID,
+          turnID: turnOf(event.sessionID)?.id,
+          actor: "plugin",
+          type: "command.blocked",
+          data: { command, reason: "saved_path_write" },
+        })
+        return yield* new Tool.Error({ message: PATH_BLOCKED })
+      }),
+    )
 
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
@@ -571,15 +759,24 @@ export const Plugin = define({
         const tool = command === undefined ? event.tool : "shell"
         const summary = command ?? summarize(event.tool, event.input)
         const exitCode = event.status === "completed" ? exitCodeOf(event.result.output) : undefined
-        const ok = event.status === "completed" && (exitCode === undefined || exitCode === null || exitCode === 0)
-        const output = HybridExpert.tail(
-          HybridExpert.redact(
-            event.status === "completed" ? textOf(event.result.content) : event.error.message,
-            global.home,
-          ),
-          30,
-        )
-        turn.executed.push({ tool, summary, ok, output, actor })
+        const failure = event.status === "completed" ? programFailure(event.tool, event.result.output) : undefined
+        const ok =
+          event.status === "completed" &&
+          failure === undefined &&
+          (exitCode === undefined || exitCode === null || exitCode === 0)
+        const output =
+          failure === "empty"
+            ? EMPTY_PROGRAM
+            : HybridExpert.tail(
+                HybridExpert.redact(
+                  event.status === "completed" ? textOf(event.result.content) : event.error.message,
+                  global.home,
+                ),
+                30,
+              )
+        const ran = turn.executed.filter((item) => item.tool === "shell").map((item) => item.summary)
+        // A Code Mode program repeats the tool calls it made, which were recorded as they ran, so only its failure is a step.
+        if (event.tool !== "execute" || !ok) turn.executed.push({ tool, summary, ok, output, actor })
         yield* emit({
           sessionID: event.sessionID,
           turnID: turn.id,
@@ -600,6 +797,35 @@ export const Plugin = define({
           })
         }
         if (actor === "expert") return
+        // The expert's plan is followed as written: a command that is not in it gets the next step of the plan named.
+        const plan = Array.from(turn.plans.values()).at(-1)
+        if (plan && command !== undefined && !turn.reminder && turn.nudges < MAX_NUDGES) {
+          const follow = HybridExpert.followPlan(plan, ran, command)
+          if (!follow.onPlan && follow.next) {
+            turn.nudges++
+            turn.reminder = `That command is not in the expert's plan. Follow the plan exactly: run step [${follow.next.id}] next, as written: ${follow.next.command}`
+            yield* emit({
+              sessionID: event.sessionID,
+              turnID: turn.id,
+              actor: "plugin",
+              type: "plan.deviated",
+              data: { command: summary, next_step: follow.next.id, next_command: follow.next.command },
+            })
+          }
+        }
+        // The same command over and over changes nothing, whether it "succeeds" or not.
+        const repeats = turn.executed.filter((item) => item.tool === tool && item.summary === summary).length
+        if (repeats >= MAX_REPEATS && !turn.looped.has(summary)) {
+          turn.looped.add(summary)
+          turn.reminder = `You have run this same command ${repeats} times and got the same kind of result, so running it again changes nothing. Stop repeating it. If a plan step needs something you cannot do, such as admin rights, tell the user exactly what to run; otherwise call ask_expert with failed_step (the command and its output):\n${summary.slice(0, 300)}`
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor: "plugin",
+            type: "loop.detected",
+            data: { step: summary, repeats },
+          })
+        }
         if (ok) {
           turn.consecutive = 0
           return
@@ -607,7 +833,9 @@ export const Plugin = define({
         const failures = (turn.failures.get(summary) ?? 0) + 1
         turn.failures.set(summary, failures)
         turn.consecutive++
-        if (failures < current.escalateAfter && turn.consecutive <= current.escalateAfter) return
+        // Different commands that fail one after another count together: the model is guessing, not fixing.
+        const failedSinceConsult = turn.executed.slice(turn.executedAtLastConsult).filter((item) => !item.ok).length
+        if (failures < current.escalateAfter && failedSinceConsult < current.escalateAfter) return
         const exhausted = turn.consults >= current.perTurn
         const delegateNow = Boolean(current.delegateAgent) && (turn.consults >= 2 || exhausted)
         turn.reminder = delegateNow
@@ -641,22 +869,194 @@ export const Plugin = define({
         if (!turn || turn.finished || owned?.parent) return
         // The Session's own background work wakes it again when it finishes; judge the turn then.
         if (event.background.some((work) => work.sessionID === event.sessionID)) return
+        // A reply with no text left the user with nothing: the model is asked to answer. After tools ran, the open steps of
+        // the expert's plan come first; otherwise a turn that ends in tool output, or in an answer written to a file, is
+        // asked to put its answer in the chat.
+        if (turn.emptyReplies < MAX_EMPTY_REPLIES) {
+          const messages = yield* ctx.session
+            .context({ sessionID: event.sessionID })
+            .pipe(Effect.orElseSucceed(() => []))
+          const afterTools = turn.executed.length > 0 || turn.consults > 0
+          const latest = Array.from(turn.plans.values()).at(-1)
+          const driving =
+            latest !== undefined &&
+            turn.drives < MAX_DRIVES &&
+            HybridExpert.progress(latest, turn.executed).some((item) => item.status !== "done")
+          const missing = afterTools
+            ? !driving && HybridTranscript.unanswered(messages)
+            : HybridTranscript.emptyReply(messages)
+          if (missing) {
+            turn.emptyReplies++
+            yield* ctx.session.synthetic({
+              sessionID: event.sessionID,
+              id: SessionMessage.ID.make(`msg_hybrid_empty_${turn.id}_${turn.emptyReplies}`),
+              text: afterTools ? answerRequest(turn.prompt) : emptyReplyRequest(turn.prompt),
+              description: "Hybrid advisor: the last reply had no answer for the user",
+              metadata: { source: "hybrid", turnID: turn.id },
+            })
+            yield* emit({
+              sessionID: event.sessionID,
+              turnID: turn.id,
+              actor: "plugin",
+              type: "reply.empty",
+              data: { attempt: turn.emptyReplies, after_tools: afterTools },
+            })
+            return
+          }
+        }
+        // The expert's plan is a list of subtasks. A reply that stops before each is done and verified is not accepted: the
+        // model is sent to the first open one, with the board of what the commands that really ran have shown.
+        const planned = Array.from(turn.plans.entries()).at(-1)
+        const board = planned ? HybridExpert.progress(planned[1], turn.executed) : []
+        if (planned && board.some((item) => item.status !== "done") && turn.drives < MAX_DRIVES) {
+          turn.drives++
+          yield* ctx.session.synthetic({
+            sessionID: event.sessionID,
+            id: SessionMessage.ID.make(`msg_hybrid_drive_${turn.id}_${turn.drives}`),
+            text: planRequest(planned[0], board),
+            description: "Hybrid advisor: steps of the plan are not done yet",
+            metadata: { source: "hybrid", turnID: turn.id },
+          })
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor: "plugin",
+            type: "plan.drive",
+            data: {
+              plan_id: planned[0],
+              round: turn.drives,
+              board: board.map((item) => ({ step: item.step.id, status: item.status })),
+            },
+          })
+          return
+        }
+        // Once, before the turn is judged, the local model checks its own work against what the user asked. The message
+        // is admitted from this hook, so the model answers in the same execution and the steps it adds join this turn.
+        if (!turn.checked && turn.executed.length > 0) {
+          turn.checked = true
+          yield* ctx.session.synthetic({
+            sessionID: event.sessionID,
+            id: SessionMessage.ID.make(`msg_hybrid_check_${turn.id}`),
+            text: selfCheckRequest(turn.prompt),
+            description: "Hybrid advisor: checking the work against the request",
+            metadata: { source: "hybrid", turnID: turn.id },
+          })
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor: "plugin",
+            type: "selfcheck.requested",
+            data: { steps: turn.executed.length },
+          })
+          return
+        }
         turn.finished = true
+        if (turn.executed.length > 0)
+          state(event.sessionID).previous = { prompt: turn.prompt, steps: turn.executed.slice(-12) }
         const now = yield* Clock.currentTimeMillis
         const after = turn.executed.slice(turn.executedAtLastConsult)
         const helped = turn.consults > 0 || turn.delegated
-        const handledBy = turn.delegated ? "delegate" : turn.consults > 0 ? "expert-advice" : turn.skill ? "skill" : "local"
+        const handledBy = turn.delegated
+          ? "delegate"
+          : turn.consults > 0
+            ? "expert-advice"
+            : turn.skill
+              ? "skill"
+              : "local"
+        // A step that failed also earns a review, so that a turn the local model did alone and got wrong is explained too.
         const reviewing =
-          turn.executed.length > 0 && (current.review === "always" || (current.review === "consulted" && helped))
-        const verdict = reviewing && current.expert ? yield* review(event.sessionID, turn, current.expert) : undefined
+          current.review === "always" ||
+          (current.review === "consulted" && (helped || turn.executed.some((item) => !item.ok)))
+        const verdict = turn.explained
+          ? turn.verdict
+          : reviewing && current.expert
+            ? yield* review(event.sessionID, turn, current.expert)
+            : undefined
+        turn.verdict = verdict
+        // Work the expert does not call done is not left there: the model is told what is missing and finishes it, once.
+        // The expert says, from evidence, that the goal cannot be reached here: the model is not sent to retry. It is asked once
+        // to tell the user why and what else can be done, so the user does not keep a wrong "done" or a silent failure.
+        if (verdict && verdict.verdict !== "success" && verdict.feasibility === "not_possible" && !turn.explained) {
+          turn.explained = true
+          turn.finished = false
+          yield* ctx.session.synthetic({
+            sessionID: event.sessionID,
+            id: SessionMessage.ID.make(`msg_hybrid_explain_${turn.id}`),
+            text: infeasibleRequest(verdict),
+            description: "Hybrid advisor: the expert says this cannot be done",
+            metadata: { source: "hybrid", turnID: turn.id },
+          })
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor: "plugin",
+            type: "review.infeasible",
+            data: { reason: verdict.reason, alternatives: verdict.alternatives },
+          })
+          return
+        }
+        // The latest plan may say the goal cannot be reached: that is the one reason to stop before it is solved.
+        const lastPlan = Array.from(turn.plans.values()).at(-1)
+        if (
+          verdict &&
+          verdict.verdict !== "success" &&
+          verdict.feasibility !== "not_possible" &&
+          turn.continues < MAX_CONTINUES &&
+          !lastPlan?.impossible
+        ) {
+          turn.continues++
+          turn.finished = false
+          // The small model may never ask the expert on its own, so the plugin asks for it, with the review's findings, and
+          // hands the model the answer to carry out. Only when the budget is used up does the model get the review alone.
+          const asked =
+            turn.consults < current.perTurn && state(event.sessionID).consults < current.perSession
+              ? yield* consult(event.sessionID, SessionMessage.ID.make(`msg_hybrid_ask_${turn.id}_${turn.continues}`), {
+                  question: turn.prompt,
+                  context: [
+                    `Review of the work so far: ${verdict.reason}`,
+                    ...(verdict.direction ? [`Next: ${verdict.direction}`] : []),
+                    ...verdict.alternatives.map((item) => `Other way: ${item}`),
+                    ...verdict.lessons.slice(0, 3),
+                  ].join("\n"),
+                  ...(planned ? { plan_id: planned[0] } : {}),
+                }).pipe(Effect.orElseSucceed(() => undefined))
+              : undefined
+          yield* ctx.session.synthetic({
+            sessionID: event.sessionID,
+            id: SessionMessage.ID.make(`msg_hybrid_continue_${turn.id}_${turn.continues}`),
+            text: asked ? expertContinue(verdict, asked.content) : continueRequest(verdict),
+            description: "Hybrid advisor: the expert says the work is not done",
+            metadata: { source: "hybrid", turnID: turn.id },
+          })
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor: "plugin",
+            type: "review.continue",
+            data: {
+              verdict: verdict.verdict,
+              reason: verdict.reason,
+              round: turn.continues,
+              expert_asked: Boolean(asked),
+            },
+          })
+          return
+        }
         // The expert's verdict, when there is one, replaces the guess from the last exit codes.
         const success = verdict
           ? verdict.verdict !== "failed"
           : (turn.executed.at(-1)?.ok ?? true) && (turn.consults === 0 || after.some((item) => item.ok))
         const lessons = verdict?.lessons ?? []
 
+        // A partial turn did something, but nothing proved it, so only a success teaches a skill.
         const fresh =
-          current.learn && helped && success
+          current.learn &&
+          helped &&
+          success &&
+          verdict?.verdict !== "partial" &&
+          // A follow-up ("yes", "no, again") is no task of its own, and a skill learned from it would only mislead.
+          !turn.previous &&
+          turn.prompt.trim().split(/\s+/).length >= 3
             ? HybridLearned.build({
                 sessionID: event.sessionID,
                 turnID: turn.id,
@@ -670,7 +1070,8 @@ export const Plugin = define({
               })
             : undefined
         const built = fresh && HybridLearned.learn(fresh, lessons)
-        const used = turn.skill ? learned.get(turn.skill) : undefined
+        // A turn that ran no step did not use the skill it was given, so it is neither a win nor a loss for it.
+        const used = turn.skill && turn.executed.length > 0 ? learned.get(turn.skill) : undefined
 
         if (used) {
           const outcome = success && !helped ? "win" : turn.delegated ? "escalated" : "loss"
@@ -716,7 +1117,12 @@ export const Plugin = define({
               steps: built.steps,
               pitfalls: built.pitfalls,
               lessons,
-              evidence: turn.executed.map((item) => ({ actor: item.actor, tool: item.tool, step: item.summary, ok: item.ok })),
+              evidence: turn.executed.map((item) => ({
+                actor: item.actor,
+                tool: item.tool,
+                step: item.summary,
+                ok: item.ok,
+              })),
               plans: Array.from(turn.plans.keys()),
             },
           })
@@ -798,7 +1204,9 @@ export const Plugin = define({
         execute: (input) =>
           Effect.gen(function* () {
             if ((yield* settings).humanFeedback === "off")
-              return yield* Effect.fail(new Error("Hybrid feedback is off. Set experimental.hybrid.human_feedback to turn it on."))
+              return yield* Effect.fail(
+                new Error("Hybrid feedback is off. Set experimental.hybrid.human_feedback to turn it on."),
+              )
             const words = input.prompt.text.trim().split(/\s+/)
             const rating = COMMAND_RATINGS[words[0]?.toLowerCase() ?? ""]
             if (!rating)
@@ -807,7 +1215,8 @@ export const Plugin = define({
               )
             const note = words.slice(1).join(" ")
             const rated = yield* rate(input.sessionID, rating, note ? note : undefined, "command")
-            if (!rated) return yield* Effect.fail(new Error("There is no finished hybrid turn in this session to rate yet."))
+            if (!rated)
+              return yield* Effect.fail(new Error("There is no finished hybrid turn in this session to rate yet."))
           }),
       })
     })
@@ -857,7 +1266,7 @@ export function readSettings(entries: ReadonlyArray<Entry>, data: string): Setti
     escalateAfter: last("escalate_after") ?? 2,
     learn: last("learn") ?? true,
     skillsDirectory: last("skills_directory") ?? path.join(data, "hybrid", "skills"),
-    review: last("review") ?? "consulted",
+    review: last("review") ?? "always",
     humanFeedback: last("human_feedback") ?? "manual",
     ...(trace ? { trace } : {}),
     retentionDays: last("trace_retention_days") ?? 30,
@@ -892,6 +1301,141 @@ function ratingOf(answer: string): HybridLearned.Rating {
   if (/\b(fail(ed|s)?|bad|wrong|broken?|not work(ing)?|didn'?t work|nahi(n)? chala)\b/i.test(answer)) return "bad"
   if (/\b(work(ed|s)?|good|great|done|yes|perfect|sahi|badhiya|chal gaya)\b/i.test(answer)) return "good"
   return "partial"
+}
+
+/** For a message that follows a turn that ran steps: what was tried, and not to answer a dispute the same way again. */
+export function followUpReminder(previous: {
+  readonly prompt: string
+  readonly steps: ReadonlyArray<{ readonly tool: string; readonly summary: string }>
+}) {
+  const task = previous.prompt.replace(/\s+/g, " ").trim().replaceAll('"', "'")
+  const commands = previous.steps
+    .filter((step) => step.tool === "shell")
+    .slice(-5)
+    .map((step) => `\`${step.summary.replace(/\s+/g, " ").slice(0, 100)}\``)
+  return [
+    `This message follows your earlier work on "${task.length > 120 ? `${task.slice(0, 119)}…` : task}".${commands.length ? ` You ran: ${commands.join("; ")}.` : ""}`,
+    "If the user says that result is wrong or incomplete, or asks again, your method was not enough: do not repeat it and do not just restate your answer. Call ask_expert for a different, more thorough way (what you tried is sent for you), then run it.",
+  ].join(" ")
+}
+
+/**
+ * For a message that shows the user is not satisfied with the last answer, which the model has to judge from the chat
+ * and does not: it says so, recaps what was asked and answered, and sends the model to the expert.
+ */
+export function unhappyReminder(followUp: HybridTranscript.FollowUp, prompt: string) {
+  const quote = (text: string) => text.replace(/\s+/g, " ").trim().replaceAll('"', "'")
+  const now = quote(prompt)
+  return [
+    followUp.kind === "repeat"
+      ? "The user is asking much the same thing again, so they were not satisfied with your last answer."
+      : "The user says your last answer is wrong, so it was not enough.",
+    `You were asked "${quote(followUp.asked)}" and answered "${quote(followUp.answered)}". Now the user says "${now.length > 200 ? `${now.slice(0, 199)}…` : now}".`,
+    "Judge it from the conversation: do not defend, repeat or restate that answer. Call ask_expert now for a different, more thorough way (the whole chat is sent for you), do what it says, then give the user the new answer.",
+  ].join(" ")
+}
+
+/** For a model that stopped with steps of the expert's plan open: which one is next, and what it has to show. */
+export function planRequest(planID: string, board: ReadonlyArray<HybridExpert.Progress>) {
+  // A step still to run or retry comes before one that only lacks its check, so one stubborn check never holds up the rest.
+  const next =
+    board.find((item) => item.status === "pending" || item.status === "failed") ??
+    board.find((item) => item.status !== "done")
+  if (!next) return ""
+  const step = next.step
+  const todo =
+    next.status === "unverified"
+      ? `its command ran, but its verify did not: run ${step.verify}`
+      : next.status === "failed"
+        ? `it failed: call ask_expert with plan_id "${planID}" and failed_step (command and output), then run what it says`
+        : `${HybridExpert.needsAdmin(step) ? "call the run_as_admin tool (it asks the user first) with" : "run"} ${step.command ?? "it"}${step.verify ? ` and then ${step.verify}` : ""}`
+  return [
+    "You stopped, but these steps of the expert's plan are not done and verified yet (a step is done only when its verify command ran and passed):",
+    HybridExpert.boardText(board),
+    `Next is [${step.id}] ${step.goal}: ${todo}.`,
+    "Run it with your tools now, read the real output, and continue with the open steps in order. Do not answer with an explanation: only when every step is done, tell the user what was done.",
+  ].join("\n")
+}
+
+/** For a model whose work the expert's review did not call done: what is missing, and to finish it with the expert's help. */
+export function continueRequest(review: {
+  readonly verdict: string
+  readonly reason: string
+  readonly lessons: ReadonlyArray<string>
+  readonly direction?: string
+  readonly alternatives?: ReadonlyArray<string>
+}) {
+  return [
+    `The expert reviewed your work against the user's request and says it ${review.verdict === "failed" ? "is not done" : "is only partly done or not verified"}: ${review.reason}`,
+    ...(review.direction ? [`Next: ${review.direction}`] : []),
+    ...(review.lessons.length ? ["What to do:", ...review.lessons.slice(0, 3).map((item) => `- ${item}`)] : []),
+    ...(review.alternatives?.length
+      ? ["Other ways to the same goal:", ...review.alternatives.map((item) => `- ${item}`)]
+      : []),
+    "If the user asked you to do something on this machine, finish it now: call ask_expert for the exact commands (the whole chat is sent with it), run them with your tools, and check the real output. If they only asked a question, answer it now in the chat, from what you found.",
+    "If what is missing needs admin rights, run that expert step with the run_as_admin tool: it asks the user for permission and Windows shows its own prompt. Never rewrite the saved PATH with shell. If the user refuses, or it is a restart or another step you cannot do yourself, do not hunt for workarounds: tell the user plainly what is left and the exact command for them to run, and stop.",
+    ANSWER_IN_CHAT,
+  ].join("\n")
+}
+
+/** For a model whose goal the expert says cannot be reached here: tell the user why, with the other ways, and stop. */
+export function infeasibleRequest(review: { readonly reason: string; readonly alternatives: ReadonlyArray<string> }) {
+  return [
+    `The expert reviewed the work and says the goal cannot be reached on this machine: ${review.reason}`,
+    ...(review.alternatives.length
+      ? ["Other ways it suggests:", ...review.alternatives.map((item) => `- ${item}`)]
+      : []),
+    "Do not try more commands or workarounds. Tell the user plainly, in the chat, what could not be done and why, and offer the other ways above.",
+    ANSWER_IN_CHAT,
+  ].join("\n")
+}
+
+/** For a model whose work the review did not call done, after the plugin asked the expert itself: the answer to carry out. */
+export function expertContinue(
+  review: { readonly verdict: string; readonly reason: string; readonly direction?: string },
+  answer: string,
+) {
+  return [
+    `The expert reviewed your work against the user's request and says it ${review.verdict === "failed" ? "is not done" : "is only partly done or not verified"}: ${review.reason}`,
+    ...(review.direction ? [`Next: ${review.direction}`] : []),
+    "The plugin has asked the expert for you. Here is its answer:",
+    answer,
+    "If the user asked you to do something, carry this out now with your tools and check the real output; do not answer with an explanation. If they asked a question, give the corrected answer in the chat. If a step needs admin rights, use the run_as_admin tool. If the expert says it cannot be done, tell the user why and stop.",
+    ANSWER_IN_CHAT,
+  ].join("\n")
+}
+
+// A small model that is told to keep working on a plain question starts to edit files or to load an unrelated skill.
+const ANSWER_IN_CHAT =
+  "Give the answer in the chat, in the language the user wrote in. Do not write or edit any file, and do not load a skill, unless the user asked for that."
+
+/** For a model that ran tools and stopped without telling the user anything. */
+export function answerRequest(prompt: string) {
+  const task = prompt.replace(/\s+/g, " ").trim().replaceAll('"', "'")
+  return [
+    `You stopped without an answer: the user cannot see tool output or files, only your reply. They asked: "${task.length > 300 ? `${task.slice(0, 299)}…` : task}"`,
+    "Reply to them now with what you found or did, using only facts from the real tool output above. If something is missing, say that. Do not call more tools.",
+    ANSWER_IN_CHAT,
+  ].join("\n")
+}
+
+/** For a model whose last reply was empty, often because it called something that is not a tool, such as a skill name. */
+export function emptyReplyRequest(prompt: string) {
+  const task = prompt.replace(/\s+/g, " ").trim().replaceAll('"', "'")
+  return [
+    "Your last reply was empty, so the user got nothing. A skill name is not a tool: if you tried to call one, use only the tools you were given instead, such as shell to run a command, ask_expert to ask the expert, and read or write for files.",
+    `Now answer the user's request: "${task.length > 300 ? `${task.slice(0, 299)}…` : task}". If you do not know how, call ask_expert.`,
+  ].join(" ")
+}
+
+export function selfCheckRequest(prompt: string) {
+  const task = prompt.replace(/\s+/g, " ").trim().replaceAll('"', "'")
+  return [
+    `Before you stop, check your work against what the user asked: "${task.length > 300 ? `${task.slice(0, 299)}…` : task}"`,
+    "Go through each thing they asked for. If any part is not done yet, or you only checked or planned it, do it now with your tools (call ask_expert for the exact commands if you don't know them) and verify it with the real output.",
+    "If everything was done and verified, reply with one short line saying what was done. Do not repeat steps that already worked.",
+    "If the user only asked a question, answer it in the chat now. Do not write or edit any file, and do not load a skill, unless the user asked for that.",
+  ].join("\n")
 }
 
 function feedbackRequest(prompt: string) {
@@ -936,6 +1480,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
+const PATH_BLOCKED =
+  "Blocked: the shell tool may not rewrite the saved PATH, which can wipe it for every program. If the user wants it changed, use the run_as_admin tool: it asks the user first, backs the PATH up and restores it if the result is empty. Without that tool, tell the user the exact command to run in their own terminal."
+
+/** Whether a shell command saves a new PATH (user or machine level), which a model must not do by itself. */
+export function pathWrite(command: string) {
+  return [
+    /SetEnvironmentVariable\s*\(\s*['"]path['"]/i,
+    /SetEnvironmentVariable\s*\([^)]*['"]machine['"]\s*\)/i,
+    /\bsetx(?:\.exe)?\s+(?:\/m\s+)?['"]?path\b/i,
+    /\bsetx(?:\.exe)?\b[^\n]*\s\/m\b/i,
+    /\breg(?:\.exe)?\s+add\b[^\n]*\\environment[^\n]*\/v\s+['"]?path\b/i,
+    /Set-ItemProperty\b[^\n]*\benvironment\b[^\n]*-name\s+['"]?path\b/i,
+  ].some((pattern) => pattern.test(command))
+}
+
 function commandOf(input: unknown) {
   return isRecord(input) && typeof input.command === "string" ? input.command : undefined
 }
@@ -948,6 +1507,21 @@ function delegateCall(input: unknown, agent: string | undefined) {
 function exitCodeOf(output: unknown) {
   if (!isRecord(output)) return undefined
   return typeof output.exitCode === "number" || output.exitCode === null ? output.exitCode : undefined
+}
+
+const EMPTY_PROGRAM =
+  'The program called no tool and returned nothing. A function that is only defined never runs: write the statements at the top level, such as `const r = await tools.shell({ command: "..." }); return r`, without wrapping them in a function.'
+
+/**
+ * A Code Mode program that fails to parse or throws still completes as a tool call, and its output has no exit code,
+ * so it would count as a success. The output marks the first with `error`; the second case is a program that called
+ * no tool and returned nothing, typically a function that was defined but never called.
+ */
+export function programFailure(tool: string, output: unknown): "error" | "empty" | undefined {
+  if (tool !== "execute" || !isRecord(output)) return undefined
+  if (output.error === true) return "error"
+  const empty = typeof output.output === "string" && ["", "null", "undefined"].includes(output.output.trim())
+  return empty && Array.isArray(output.toolCalls) && output.toolCalls.length === 0 ? "empty" : undefined
 }
 
 // A short, stable description of a non-shell tool call: its first path- or pattern-like argument.
