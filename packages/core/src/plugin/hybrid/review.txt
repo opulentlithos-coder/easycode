@@ -5,7 +5,7 @@ Environment: ${os} ${arch}, shell ${shell}, working directory ${cwd}.
 <task>
 ${task}
 </task>
-${plans}<executed>
+${plans}${skill}<executed>
 ${executed}
 </executed>
 ${conversation}
@@ -25,7 +25,9 @@ Then write up to 5 lessons for a smaller model that does this task on this machi
 
 Only you can call a task complete, so judge: was it completed, was it completed correctly, was the result verified by real output, and was the process optimal?
 
-Then turn the work into reusable skills, so the smaller model needs you less next time. Prefer the smallest reusable units (micro-skills), for example "detect operating system", "detect package manager", "check permissions", "install package", "validate installation", "roll back installation", each its own skill. Make each platform independent where the evidence allows: not "install Python on Ubuntu" but "install and validate software on Linux, Windows and macOS"; list in platforms only the systems you are sure of. Propose up to 6 skills, only from steps that really ran and passed, none for a failed task, and none that only repeat the task itself.
+Then turn the work into reusable skills, so the smaller model needs you less next time. Prefer the smallest reusable units (micro-skills), for example "detect operating system", "detect package manager", "check permissions", "install package", "validate installation", "roll back installation", each its own skill. Make each platform independent where the evidence allows: not "install Python on Ubuntu" but "install and validate software on Linux, Windows and macOS"; list in platforms only the systems you are sure of. Propose as many skills as the verified steps support (up to 12), only from steps that really ran and passed, none for a failed task, and none that only repeat the task itself. Ask yourself how this solution generalizes and how it reduces the need for you next time.
+
+When <skill_used> is present, the smaller model was given that learned skill. Judge it too: did its steps work as written, were they in the right order, are they missing a validation or a recovery? If it failed or needed your help, do not keep it as it is: put an improved version in skills under the same name, or split it into smaller skills with their own names, and say in lessons what was wrong with it. A skill that worked needs no change.
 
 Reply with this JSON object only:
 {"verdict": "success" | "partial" | "failed", "score": 0.0 to 1.0, "reason": "one sentence", "feasibility": "possible" | "not_possible" | "unclear", "direction": "...", "alternatives": ["..."], "lessons": ["..."], "skills": [{"name": "short-kebab-case-name", "purpose": "one sentence", "inputs": ["..."], "outputs": ["..."], "prerequisites": ["..."], "workflow": ["one concrete step, with its command when it is a command"], "validation": ["how to prove it worked"], "failure_modes": ["..."], "recovery": ["..."], "platforms": ["windows", "linux", "darwin"], "related": ["other-skill-name"]}]}

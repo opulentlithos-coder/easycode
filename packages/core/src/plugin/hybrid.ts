@@ -59,6 +59,10 @@ const Input = Schema.Struct({
   plan_id: Schema.optionalKey(Schema.String).annotate({
     description: "The plan_id of an earlier expert plan, when asking a follow-up about it.",
   }),
+  draft_plan: Schema.optionalKey(Schema.String).annotate({
+    description:
+      "Your own plan for the task: the goal, the tools you would use, the tasks and subtasks in order, and how you would check each one. The expert reviews it and approves, corrects, expands or rejects it before you run anything.",
+  }),
   failed_step: Schema.optionalKey(
     Schema.Struct({
       id: Schema.String.annotate({ description: "The id of the plan step that failed, such as s2." }),
@@ -391,6 +395,7 @@ export const Plugin = define({
       const model = modelRef(expert)
       const started = yield* Clock.currentTimeMillis
       const conversation = yield* conversationOf(sessionID)
+      const skill = turn.skill ? learned.get(turn.skill) : undefined
       const askReview = (retry: boolean) =>
         ask(
           HybridExpert.reviewPrompt({
@@ -402,6 +407,7 @@ export const Plugin = define({
               summary: HybridExpert.redact(item.summary, global.home),
             })),
             conversation,
+            ...(skill ? { skill: HybridLearned.markdown(skill) } : {}),
             retry,
           }),
           model,
@@ -542,9 +548,13 @@ export const Plugin = define({
               output: HybridExpert.tail(HybridExpert.redact(input.failed_step.output, global.home)),
             }
           : undefined
+        const failedGoal = previous?.steps.find((step) => step.id === input.failed_step?.id)?.goal
+        const draft = input.draft_plan
+          ? HybridExpert.redact(input.draft_plan, global.home).slice(0, CONTEXT_LIMIT)
+          : undefined
         const model = modelRef(current.expert)
         const key =
-          previous || failed || earlier || tried.some((item) => !item.ok)
+          previous || failed || earlier || draft || tried.some((item) => !item.ok)
             ? undefined
             : createHash("sha256")
                 .update(JSON.stringify([question.trim().toLowerCase(), env.os, env.shell, model.providerID, model.id]))
@@ -562,6 +572,7 @@ export const Plugin = define({
             question,
             context: extra ?? null,
             plan_id: input.plan_id ?? null,
+            draft_plan: draft ?? null,
             failed_step: failed ?? null,
             follow_up: Boolean(previous || failed),
             tried: tried.length,
@@ -588,6 +599,7 @@ export const Plugin = define({
                 failed,
                 tried,
                 earlier,
+                draft,
                 conversation,
                 escalation:
                   failed || tried.some((item) => !item.ok)
@@ -596,6 +608,14 @@ export const Plugin = define({
                         tools: Array.from(new Set(tried.map((item) => item.tool))),
                         skill: turn?.skill,
                         commands: tried.filter((item) => item.tool === "shell").length,
+                        commandLog: tried
+                          .filter((item) => item.tool === "shell")
+                          .slice(-8)
+                          .map((item) => `${item.ok ? "ok" : "FAILED"}: ${item.summary.slice(0, 160)}`),
+                        logs: tried.findLast((item) => !item.ok)?.output,
+                        ...(failed
+                          ? { current: `${failed.id} ${failedGoal ?? ""}: ${failed.command.slice(0, 160)}`.replace("  ", " ") }
+                          : {}),
                         attempts: turn?.consults ?? 0,
                         errors: tried
                           .filter((item) => !item.ok)
@@ -849,6 +869,25 @@ export const Plugin = define({
           type: "step.executed",
           data: { tool: event.tool, summary, ok, exit_code: exitCode ?? null, output },
         })
+        if (!ok)
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor,
+            type: "error.logged",
+            data: { tool: event.tool, summary, exit_code: exitCode ?? null, error: firstLine(output) },
+          })
+        // A command that is a plan step's verify is that step's validation: its result is logged on its own.
+        const checking = Array.from(turn.plans.values()).at(-1)
+        const validated = checking && command !== undefined ? HybridExpert.verifiedStep(checking, command) : undefined
+        if (validated)
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor,
+            type: "validation.checked",
+            data: { step: validated.id, goal: validated.goal, command: summary, ok, expect: validated.expect ?? null },
+          })
 
         const delegate = delegateCall(event.input, current.delegateAgent)
         if (delegate) {

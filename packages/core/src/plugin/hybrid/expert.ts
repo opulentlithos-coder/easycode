@@ -11,6 +11,8 @@ export const Step = Schema.Struct({
   verify: Schema.optionalKey(Schema.String),
   expect: Schema.optionalKey(Schema.String),
   on_fail: Schema.optionalKey(Schema.String),
+  /** The tools this step needs (shell, read, grep, edit, a web search, run_as_admin), so the smaller model knows what to reach for. */
+  tools: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The command needs administrator rights: the smaller model runs it with run_as_admin, which asks the user first. */
   admin: Schema.optionalKey(Schema.Boolean),
 })
@@ -98,7 +100,8 @@ const REVIEW_STEPS = 40
 const REVIEW_OUTPUT_LINES = 8
 const MAX_LESSONS = 5
 const MAX_ALTERNATIVES = 4
-const MAX_SKILLS = 6
+// A task may yield as many micro-skills as its verified steps support; this only bounds a runaway reply.
+const MAX_SKILLS = 12
 const RETRY = "\nYour previous reply was not valid JSON. Reply with the JSON object only."
 
 export function parse(text: string) {
@@ -131,9 +134,12 @@ export function reviewPrompt(input: {
   readonly executed: ReadonlyArray<ReviewedStep>
   /** The whole chat so far, from HybridTranscript. */
   readonly conversation?: string
+  /** The learned skill the turn was given, so the expert can judge it and improve or split it. */
+  readonly skill?: string
   readonly retry?: boolean
 }) {
   return render(REVIEW, {
+    skill: input.skill ? `<skill_used>\n${escape(input.skill)}\n</skill_used>\n` : "",
     conversation: input.conversation ? `<conversation>\n${escape(input.conversation)}\n</conversation>\n` : "",
     os: input.environment.os,
     arch: input.environment.arch,
@@ -181,9 +187,12 @@ export function prompt(input: {
   readonly earlier?: { readonly prompt: string; readonly request: string; readonly steps: ReadonlyArray<ReviewedStep> }
   /** What the plugin knows of the small model's struggle, so the expert never gets a vague request. */
   readonly escalation?: Escalation
+  /** The smaller model's own plan, which the expert reviews before it is carried out. */
+  readonly draft?: string
   readonly retry?: boolean
 }) {
   return render(EXPERT, {
+    draft: input.draft ? `<draft_plan>\n${escape(input.draft)}\n</draft_plan>\n` : "",
     escalation: input.escalation ? escalationBlock(input.escalation) : "",
     os: input.environment.os,
     arch: input.environment.arch,
@@ -215,17 +224,26 @@ export interface Escalation {
   /** How often the expert was already asked in this turn. */
   readonly attempts: number
   readonly assumptions: ReadonlyArray<string>
+  /** The task and subtask the smaller model is stuck on: the failed step's id, goal and command. */
+  readonly current?: string
+  /** The commands it executed, newest last, so the expert sees what was tried and not only how many. */
+  readonly commandLog?: ReadonlyArray<string>
+  /** The tail of the latest failing output. */
+  readonly logs?: string
 }
 
-// Goal, environment, tools, skills, commands, errors, attempts and assumptions; the plan and conversation carry the rest.
+// Goal, current task, environment, tools, skills, commands, logs, errors, attempts and assumptions.
 function escalationBlock(item: Escalation) {
   return [
     "<escalation>",
     `goal: ${escape(item.goal)}`,
+    ...(item.current ? [`current task: ${escape(item.current)}`] : []),
     `tools used: ${item.tools.length ? item.tools.join(", ") : "none yet"}`,
     `skill used: ${item.skill ?? "none"}`,
     `commands executed: ${item.commands}`,
+    ...(item.commandLog?.length ? ["command log:", ...item.commandLog.map((command) => `- ${escape(command)}`)] : []),
     `earlier consults this turn: ${item.attempts}`,
+    ...(item.logs ? ["latest log:", escape(item.logs)] : []),
     ...(item.errors.length ? ["errors:", ...item.errors.map((error) => `- ${escape(error)}`)] : []),
     ...(item.assumptions.length ? ["current assumptions:", ...item.assumptions.map((text) => `- ${escape(text)}`)] : []),
     "</escalation>\n",
@@ -272,6 +290,7 @@ export function format(planID: string, plan: Plan) {
       `${index + 1}. [${step.id}] ${step.goal}`,
       ...(step.command ? [`   command: ${step.command}`] : []),
       ...(step.verify ? [`   verify: ${step.verify}`] : []),
+      ...(step.tools?.length ? [`   tools: ${step.tools.join(", ")}`] : []),
       ...(step.expect ? [`   expect: ${step.expect}`] : []),
       ...(step.on_fail ? [`   if it fails: ${step.on_fail}`] : []),
       ...(needsAdmin(step)
@@ -303,6 +322,11 @@ export function followPlan(plan: Plan, ran: ReadonlyArray<string>, command: stri
     onPlan: plan.steps.some((step) => sameCommand(command, step.command) || sameCommand(command, step.verify)),
     next: plan.steps.find((step) => step.command && !ran.some((item) => sameCommand(item, step.command))),
   }
+}
+
+/** The plan step whose verify command the smaller model just ran, which is a validation to log. */
+export function verifiedStep(plan: Plan, command: string) {
+  return plan.steps.find((step) => sameCommand(command, step.verify))
 }
 
 export type Status = "done" | "unverified" | "failed" | "pending"

@@ -1366,6 +1366,76 @@ describe("hierarchical agent system", () => {
     expect(text).toContain("- sudo exists")
   })
 
+  test("the escalation package also carries the current task, the command log and the latest log", () => {
+    const text = HybridExpert.prompt({
+      environment: env,
+      question: "q",
+      escalation: {
+        goal: "install python",
+        tools: ["shell"],
+        commands: 2,
+        attempts: 1,
+        errors: [],
+        assumptions: [],
+        current: "s2 Install: winget install python",
+        commandLog: ["ok: winget --version", "FAILED: winget install python"],
+        logs: "No package found",
+      },
+    })
+    expect(text).toContain("current task: s2 Install: winget install python")
+    expect(text).toContain("- FAILED: winget install python")
+    expect(text).toContain("latest log:\nNo package found")
+  })
+
+  test("the smaller model's draft plan goes to the expert for review, and is left out otherwise", () => {
+    expect(HybridExpert.prompt({ environment: env, question: "q" })).not.toContain("<draft_plan>\n")
+    const text = HybridExpert.prompt({ environment: env, question: "q", draft: "1. check os <2. install" })
+    expect(text).toContain("<draft_plan>\n1. check os &lt;2. install\n</draft_plan>")
+    expect(text).toContain("APPROVE, CORRECT, EXPAND or REJECT")
+    expect(text).not.toContain("${draft}")
+  })
+
+  test("a step names its tools, and the plan shows them", () => {
+    const parsed = HybridExpert.parse(
+      '{"summary":"s","steps":[{"id":"s1","goal":"look","command":"uname -a","tools":["shell"],"verify":"uname -a"}]}',
+    )!
+    expect(parsed.steps[0]?.tools).toEqual(["shell"])
+    expect(HybridExpert.format("pln_1", parsed)).toContain("tools: shell")
+    expect(HybridExpert.parse('{"summary":"s","steps":[{"id":"s1","goal":"look"}]}')?.steps[0]?.tools).toBeUndefined()
+  })
+
+  test("a command that is a step's verify is found, so its result can be logged as a validation", () => {
+    const parsed = HybridExpert.parse(JSON.stringify(plan))!
+    expect(HybridExpert.verifiedStep(parsed, "py --version")?.id).toBe("s1")
+    expect(HybridExpert.verifiedStep(parsed, "winget install -e --id Python.Python.3.13")).toBeUndefined()
+  })
+
+  test("the review is told which learned skill was used so it can improve or split it", () => {
+    const without = HybridExpert.reviewPrompt({ environment: env, task: "t", plans: [], executed: [] })
+    expect(without).not.toContain("<skill_used>\n")
+    expect(without).not.toContain("${skill}")
+    const text = HybridExpert.reviewPrompt({
+      environment: env,
+      task: "t",
+      plans: [],
+      executed: [],
+      skill: "# install-python\n1. `winget install python`",
+    })
+    expect(text).toContain("<skill_used>\n# install-python")
+    expect(text).toContain("split it into smaller skills")
+  })
+
+  test("a review may return more than six micro-skills, up to twelve", () => {
+    const skills = Array.from({ length: 14 }, (_, index) => ({ name: `skill-${index}`, workflow: ["do it"] }))
+    const review = HybridExpert.parseReview(JSON.stringify({ verdict: "success", skills }))!
+    expect(review.skills).toHaveLength(12)
+  })
+
+  test("the local prompt tells the model to send its own plan as draft_plan before anything runs", () => {
+    expect(LOCAL_TEXT).toContain("draft_plan")
+    expect(LOCAL_TEXT).toContain("approve, correct, expand or reject")
+  })
+
   test("a micro-skill round-trips through its bookkeeping and renders every storage field", () => {
     const made = HybridLearned.fromMicro(micro, turn, ["validate-install"])
     expect(HybridLearned.parseMeta(JSON.parse(JSON.stringify(made)))).toEqual(made)

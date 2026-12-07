@@ -214,7 +214,9 @@ bun dev run "python install karo"         # bina TUI, ek prompt
 
 1. Plugin learned skills me dhoondhta hai. Pehli baar kuch nahi milta.
 2. Local model `ask_expert` call karta hai. Plugin machine ki details (OS, shell, folder) apne-aap jodta hai aur secrets hata deta hai.
-3. Expert JSON plan deta hai: steps, exact commands, verify commands.
+2b. **Local ka apna plan expert review karta hai (spec Phase 1 aur 2):** local model pehle apna plan likhta hai (goal, tools, tasks/subtasks, validations) aur `ask_expert` ko `draft_plan` me bhejta hai. Expert use mentor ki tarah dekhta hai (poora hai? sahi hai? behtar tool/command?) aur `decision` deta hai: APPROVE / CORRECT / EXPAND / REJECT, saath me `why` (kya badla, kaunsa reusable pattern, kaunsi chhoti skills yaad rakhni hain). `draft_plan` `expert.asked` trace me dikhta hai. Draft ke saath jawab cache nahi hota.
+3. Expert JSON plan deta hai: steps, exact commands, har step ke `tools` (kaunse tools lagenge), verify commands.
+3b. **Escalation package (fail hone par):** expert ko vague sawal nahi jaata. Plugin khud bhejta hai: goal, current task (fail hua step id + goal + command), tools used, skill used, chalaye gaye commands ki list (ok/FAILED), latest log, errors, attempts aur assumptions.
 4. Local har step **khud** shell tool se chalata hai aur verify karta hai. Plan ko **hu-ba-hu** follow karna hai: agar local plan me na diya hua command chalaye, to plugin use agle step ka naam aur command batata hai (`plan.deviated` trace event, ek turn me max 3 baar).
 4b. Plan me koi step fail ho to expert ko wapas **"kya kya chalaya, kya fail hua, asli output"** apne-aap jaata hai (`<tried>`). Expert jawab me `diagnosis` deta hai (kaun sa command galat tha, kyun, kya chalana hai) aur plan ka pehla step wahi sudhra hua command hota hai. Local ko plan me ye "What went wrong" line sabse upar dikhti hai.
 4c. **User jab pichhle jawab par sawal uthaye** ("galat hai", "5 version hai", ya wahi sawal dobara): plugin pichhle turn ke steps yaad rakhta hai. Naye message par local ko reminder milta hai ki "pehle tumne ye chalaya tha; agar user galat bol raha hai to wahi dohrao mat, `ask_expert` se alag, zyada poora tareeka lo". Expert ko plugin khud bhejta hai: pichhle turn me kya chala (`<previous_attempt>`) aur user ne ab kya kaha (`<user_request>`). Expert ko rule hai ki dispute par pehla tareeka adhura maane aur alag tareeka de (jaise installed cheezon ke liye registry + package manager + folders, sirf ek command nahi). Trace me `expert.asked` ke `follows_earlier_turn` se dikhta hai.
@@ -240,6 +242,7 @@ bun dev run "python install karo"         # bina TUI, ek prompt
 6. Turn khatam: expert poora kaam review karta hai (6.1). Phir jo steps pass hue, unse skill banti hai, jaise `python-install-win32`, aur review ke lessons usme jud jaate hain.
 7. Config ho to user se poocha jaata hai ki kaam kaisa raha (6.2).
 8. Agli baar same kaam: skill inject hoti hai, local seedha karta hai, **expert ko 0 calls**.
+9. **Skill chalne ke baad bhi review:** jis turn me learned skill di gayi, review prompt me wo skill (`<skill_used>`) bhi jaati hai. Skill fail hui ya expert ki madad lagi to expert use sudhar kar ya chhoti skills me todkar (same naam se improved, ya naye naam se split) wapas deta hai, aur `lessons` me likhta hai ki skill me kya galat tha. Ek task se ab 12 tak micro-skills ban sakti hain.
 
 ### 6.1 Expert ka feedback (review)
 
@@ -322,6 +325,18 @@ OPENCODE_HYBRID_TRACE=full bun dev --standalone
 | `full` | Poore sawal, expert ke jawab, command outputs (aakhri lines), skill diffs |
 
 Dono levels me secrets (API keys, tokens, passwords, emails) aur home path save hone se **pehle** hata diye jaate hain.
+
+### Kaun sa event kab log hota hai
+
+| Log | Events |
+|---|---|
+| Planning | `expert.asked` (ab `draft_plan` bhi: local model ka apna plan), `expert.answered` (decision, steps, tools) |
+| Review | `expert.reviewed`, `review.continue`, `review.infeasible` |
+| Tool / Command / Execution | `step.executed`, `command.blocked`, `admin.requested`, `admin.finished` |
+| Validation | `validation.checked` (jab koi command plan step ka `verify` ho: step, ok, expect) |
+| Error | `error.logged` (har fail hua step: tool, exit code, pehli error line) |
+| Recovery | `trigger.fired`, `plan.deviated`, `plan.drive`, `loop.detected`, `selfcheck.requested` |
+| Learning / Skill | `skill.created`, `skill.merged`, `skill.lifecycle`, `human.feedback` |
 
 ### Dekho
 
