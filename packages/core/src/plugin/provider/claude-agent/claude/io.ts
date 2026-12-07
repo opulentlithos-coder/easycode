@@ -1,6 +1,7 @@
 export * as ClaudeIO from "./io.js"
 
 import type { Options } from "@anthropic-ai/claude-agent-sdk"
+import { existsSync } from "node:fs"
 import { readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import { which } from "../../../../util/which.js"
@@ -20,7 +21,7 @@ export interface Interface {
 }
 
 export const real: Interface = {
-  which: () => process.env.OPENCODE_CLAUDE_PATH || which("claude") || undefined,
+  which: () => process.env.OPENCODE_CLAUDE_PATH || executable(which("claude")),
   env: () => process.env,
   sessionExists: async (sessionID, configDir) => {
     if (configDir) {
@@ -48,6 +49,15 @@ export const real: Interface = {
   },
   remove: (sessionID, configDir) =>
     configDir ? inFolder(configDir, "remove", [sessionID]) : helpers.remove(sessionID),
+}
+
+// On Windows `which` finds npm's claude.cmd shim, which the SDK cannot spawn without a shell (EINVAL). The npm package
+// keeps the real claude.exe beside it, so use that.
+export function executable(found: string | null | undefined) {
+  if (!found) return undefined
+  if (!/\.(cmd|bat)$/i.test(found)) return found
+  const native = path.join(path.dirname(found), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+  return existsSync(native) ? native : found
 }
 
 class WorkerUnavailableError extends Error {}
