@@ -18,6 +18,10 @@ export type Step = typeof Step.Type
 
 export const Plan = Schema.Struct({
   summary: Schema.String,
+  /** The master's call on a plan or draft it was asked to review. */
+  decision: Schema.optionalKey(Schema.Literals(["APPROVE", "CORRECT", "EXPAND", "REJECT"])),
+  /** The master as trainer: why this approach, which tool and command to prefer, which pattern to reuse. */
+  why: Schema.optionalKey(Schema.String),
   /** After a failure: which command was wrong and why, so the smaller model reads it before it retries. */
   diagnosis: Schema.optionalKey(Schema.String),
   assumptions: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
@@ -43,8 +47,28 @@ export interface FailedStep {
   readonly output: string
 }
 
+const list = Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([])))
+
+/** A smallest reusable unit the expert extracted from a finished turn. */
+export const MicroSkill = Schema.Struct({
+  name: Schema.String,
+  purpose: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  inputs: list,
+  outputs: list,
+  prerequisites: list,
+  workflow: list,
+  validation: list,
+  failure_modes: list,
+  recovery: list,
+  platforms: list,
+  related: list,
+})
+export type MicroSkill = typeof MicroSkill.Type
+
 /** The expert's judgement of a finished turn, from its real tool output. */
 export const Review = Schema.Struct({
+  // Reusable skills the expert extracted; the plugin stores them next to the skill learned from the turn itself.
+  skills: Schema.Array(MicroSkill).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   verdict: Schema.Literals(["success", "partial", "failed"]),
   score: Schema.optionalKey(Schema.Finite),
   reason: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
@@ -74,6 +98,7 @@ const REVIEW_STEPS = 40
 const REVIEW_OUTPUT_LINES = 8
 const MAX_LESSONS = 5
 const MAX_ALTERNATIVES = 4
+const MAX_SKILLS = 6
 const RETRY = "\nYour previous reply was not valid JSON. Reply with the JSON object only."
 
 export function parse(text: string) {
@@ -87,6 +112,7 @@ export function parseReview(text: string) {
       ...review,
       lessons: review.lessons.filter((item) => item.trim().length > 0).slice(0, MAX_LESSONS),
       alternatives: review.alternatives.filter((item) => item.trim().length > 0).slice(0, MAX_ALTERNATIVES),
+      skills: review.skills.filter((item) => item.name.trim() && item.workflow.length > 0).slice(0, MAX_SKILLS),
     }
   )
 }
@@ -153,9 +179,12 @@ export function prompt(input: {
   readonly conversation?: string
   /** When this message follows earlier work: what the user asked then, what was run, and what the user says now. */
   readonly earlier?: { readonly prompt: string; readonly request: string; readonly steps: ReadonlyArray<ReviewedStep> }
+  /** What the plugin knows of the small model's struggle, so the expert never gets a vague request. */
+  readonly escalation?: Escalation
   readonly retry?: boolean
 }) {
   return render(EXPERT, {
+    escalation: input.escalation ? escalationBlock(input.escalation) : "",
     os: input.environment.os,
     arch: input.environment.arch,
     shell: input.environment.shell,
@@ -175,6 +204,32 @@ export function prompt(input: {
       ? `<previous_attempt request="${escape(input.earlier.prompt)}">\n${stepLines(input.earlier.steps)}\n</previous_attempt>\n<user_request>\n${escape(input.earlier.request)}\n</user_request>\n`
       : "",
   }).concat(input.retry ? RETRY : "")
+}
+
+export interface Escalation {
+  readonly goal: string
+  readonly tools: ReadonlyArray<string>
+  readonly skill?: string
+  readonly commands: number
+  readonly errors: ReadonlyArray<string>
+  /** How often the expert was already asked in this turn. */
+  readonly attempts: number
+  readonly assumptions: ReadonlyArray<string>
+}
+
+// Goal, environment, tools, skills, commands, errors, attempts and assumptions; the plan and conversation carry the rest.
+function escalationBlock(item: Escalation) {
+  return [
+    "<escalation>",
+    `goal: ${escape(item.goal)}`,
+    `tools used: ${item.tools.length ? item.tools.join(", ") : "none yet"}`,
+    `skill used: ${item.skill ?? "none"}`,
+    `commands executed: ${item.commands}`,
+    `earlier consults this turn: ${item.attempts}`,
+    ...(item.errors.length ? ["errors:", ...item.errors.map((error) => `- ${escape(error)}`)] : []),
+    ...(item.assumptions.length ? ["current assumptions:", ...item.assumptions.map((text) => `- ${escape(text)}`)] : []),
+    "</escalation>\n",
+  ].join("\n")
 }
 
 /** The plan as the session's model reads it: numbered steps it can execute one at a time. */
@@ -202,8 +257,9 @@ export function format(planID: string, plan: Plan) {
       "No steps are needed. Give the user an answer that agrees with this, and correct your draft where it differs.",
     ].join("\n")
   return [
-    `Expert plan ${planID}: ${plan.summary}`,
+    `Expert plan ${planID}${plan.decision ? ` (${plan.decision})` : ""}: ${plan.summary}`,
     ...(plan.diagnosis ? [`What went wrong: ${plan.diagnosis}`] : []),
+    ...(plan.why ? [`Lesson: ${plan.why}`] : []),
     ...(plan.assumptions.length ? ["Assumptions:", ...plan.assumptions.map((item) => `- ${item}`)] : []),
     ...(research.length
       ? [

@@ -14,6 +14,7 @@ import { Document, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { ConfigModel } from "@opencode/schema/config/model"
 import { FSUtil } from "@opencode/util/fs-util"
+import LOCAL_TEXT from "../../src/plugin/hybrid/local.txt"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 
@@ -198,6 +199,7 @@ describe("HybridExpert", () => {
       reason: "Installed but not verified.",
       lessons: ["Run py --version after winget.", "a", "b", "c", "d"],
       alternatives: [],
+      skills: [],
     })
     expect(HybridExpert.parseReview('{"verdict":"maybe"}')).toBeUndefined()
     expect(HybridExpert.parseReview('{"verdict":"failed"}')).toEqual({
@@ -205,7 +207,63 @@ describe("HybridExpert", () => {
       reason: "",
       lessons: [],
       alternatives: [],
+      skills: [],
     })
+  })
+
+  test("keeps the expert's micro-skills that have a name and a workflow, and turns them into skills", () => {
+    const review = HybridExpert.parseReview(
+      JSON.stringify({
+        verdict: "success",
+        skills: [
+          {
+            name: "detect-package-manager",
+            purpose: "Find the package manager.",
+            workflow: ["Run `winget --version`"],
+            validation: ["Exit code is 0"],
+            platforms: ["Windows", "linux"],
+            related: ["install-package"],
+          },
+          { name: "", workflow: ["x"] },
+          { name: "no-workflow" },
+        ],
+      }),
+    )
+    expect(review?.skills.map((item) => item.name)).toEqual(["detect-package-manager"])
+    const made = HybridLearned.fromMicro(
+      review!.skills[0]!,
+      {
+        sessionID: "ses_1",
+        turnID: "msg_1",
+        prompt: "install python",
+        env: { os: "win32", shell: "powershell" },
+        summaries: [],
+        executed: [],
+        delegated: false,
+        now: 1,
+      },
+      ["validate-install"],
+    )
+    expect(made.kind).toBe("micro")
+    expect(made.platforms).toEqual(["windows", "linux"])
+    expect(made.related).toEqual(["install-package", "validate-install"])
+    expect(HybridLearned.markdown(made)).toContain("## Validation")
+    // The expert says "windows"; the platform in use reports "win32".
+    expect(HybridLearned.match("find the package manager", { os: "win32" }, [made])?.best?.skill.id).toBe(made.id)
+    expect(HybridLearned.match("find the package manager", { os: "darwin" }, [made])?.best).toBeUndefined()
+  })
+
+  test("shows the master's decision and lesson, and sends an escalation package", () => {
+    const text = HybridExpert.format("pln_9", { ...plan, decision: "CORRECT", why: "winget beats a manual download." })
+    expect(text).toContain("(CORRECT)")
+    expect(text).toContain("Lesson: winget beats a manual download.")
+    const asked = HybridExpert.prompt({
+      environment: env,
+      question: "fix it",
+      escalation: { goal: "install python", tools: ["shell"], commands: 2, attempts: 1, errors: ["winget: not found"], assumptions: [] },
+    })
+    expect(asked).toContain("<escalation>")
+    expect(asked).toContain("winget: not found")
   })
 
   test("builds a review prompt from the task, the plans and the escaped tool output", () => {
@@ -1153,5 +1211,180 @@ describe("plan board with an unrunnable verify and admin steps", () => {
     expect(HybridPlugin.pathWrite("[Environment]::SetEnvironmentVariable('JAVA_HOME','C:/jdk','Machine')")).toBe(true)
     expect(HybridPlugin.pathWrite("setx JAVA_HOME C:/jdk /M")).toBe(true)
     expect(HybridPlugin.pathWrite("[Environment]::SetEnvironmentVariable('JAVA_HOME','C:/jdk','User')")).toBe(false)
+  })
+})
+
+describe("hierarchical agent system", () => {
+  const turn = {
+    sessionID: "ses_1",
+    turnID: "msg_1",
+    prompt: "install python on this machine",
+    env: { os: "linux", shell: "bash" },
+    summaries: [],
+    executed: [],
+    delegated: false,
+    now: 10,
+  }
+  const micro = HybridExpert.parseReview(
+    JSON.stringify({
+      verdict: "success",
+      skills: [
+        {
+          name: "install-package",
+          purpose: "Install software.",
+          inputs: ["package"],
+          outputs: ["installed package"],
+          prerequisites: ["network"],
+          workflow: ["Run the package manager"],
+          validation: ["package --version exits 0"],
+          failure_modes: ["no network"],
+          recovery: ["retry later"],
+          platforms: ["linux", "windows", "macos"],
+        },
+      ],
+    }),
+  )!.skills[0]!
+
+  test("the prompts carry the trainer, decision, subtask, micro-skill and output rules", () => {
+    const asked = HybridExpert.prompt({ environment: env, question: "q" })
+    expect(asked).toContain("trainer")
+    expect(asked).toContain("APPROVE")
+    expect(asked).toContain("s2.1")
+    expect(asked).toContain('"why"')
+    expect(asked).not.toContain("${escalation}")
+    const reviewed = HybridExpert.reviewPrompt({ environment: env, task: "t", plans: [], executed: [] })
+    expect(reviewed).toContain("micro-skills")
+    expect(reviewed).toContain("Only you can call a task complete")
+    expect(reviewed).toContain('"failure_modes"')
+  })
+
+  test("a decision must be one of the four, and why is optional", () => {
+    expect(HybridExpert.parse('{"summary":"s","decision":"REJECT","why":"w","steps":[]}')?.decision).toBe("REJECT")
+    expect(HybridExpert.parse('{"summary":"s","decision":"MAYBE","steps":[]}')).toBeUndefined()
+    expect(HybridExpert.parse('{"summary":"s","steps":[]}')?.why).toBeUndefined()
+  })
+
+  test("a plan with dotted subtask ids is tracked step by step", () => {
+    const nested = HybridExpert.parse(
+      JSON.stringify({
+        summary: "s",
+        steps: [
+          { id: "s1", goal: "check os", command: "uname -a", verify: "uname -a" },
+          { id: "s1.1", goal: "check version", command: "lsb_release -a", verify: "lsb_release -a" },
+        ],
+      }),
+    )!
+    const board = HybridExpert.progress(nested, [
+      { tool: "shell", summary: "uname -a", ok: true },
+      { tool: "shell", summary: "uname -a", ok: true },
+    ])
+    expect(board.map((item) => item.status)).toEqual(["done", "pending"])
+  })
+
+  test("the escalation package is left out unless asked for, and lists goal, tools, errors and assumptions", () => {
+    expect(HybridExpert.prompt({ environment: env, question: "q" })).not.toContain("<escalation>")
+    const text = HybridExpert.prompt({
+      environment: env,
+      question: "q",
+      escalation: {
+        goal: "install <python>",
+        tools: ["shell", "read"],
+        skill: "install-python",
+        commands: 3,
+        attempts: 2,
+        errors: ["apt: permission denied"],
+        assumptions: ["sudo exists"],
+      },
+    })
+    expect(text).toContain("goal: install &lt;python&gt;")
+    expect(text).toContain("tools used: shell, read")
+    expect(text).toContain("skill used: install-python")
+    expect(text).toContain("commands executed: 3")
+    expect(text).toContain("earlier consults this turn: 2")
+    expect(text).toContain("- apt: permission denied")
+    expect(text).toContain("- sudo exists")
+  })
+
+  test("a micro-skill round-trips through its bookkeeping and renders every storage field", () => {
+    const made = HybridLearned.fromMicro(micro, turn, ["validate-install"])
+    expect(HybridLearned.parseMeta(JSON.parse(JSON.stringify(made)))).toEqual(made)
+    const text = HybridLearned.markdown(made)
+    for (const title of [
+      "Purpose: Install software.",
+      "Supported platforms: linux, windows, macos",
+      "## Inputs",
+      "## Outputs",
+      "## Prerequisites",
+      "## Validation",
+      "## Failure modes",
+      "## Recovery",
+      "## Related skills",
+      "## Generated from tasks",
+    ])
+      expect(text).toContain(title)
+    expect(made.related).toEqual(["validate-install"])
+    expect(made.status).toBe("candidate")
+  })
+
+  test("a skill file from before these fields still loads as a task skill", () => {
+    const old = HybridLearned.build({
+      ...turn,
+      executed: [{ tool: "shell", summary: "python --version", ok: true, output: "Python 3" }],
+    })!
+    const stripped = Object.fromEntries(
+      Object.entries(old).filter(
+        ([key]) =>
+          !["kind", "purpose", "inputs", "outputs", "prerequisites", "validation", "failure_modes", "recovery", "platforms", "related"].includes(key),
+      ),
+    )
+    const loaded = HybridLearned.parseMeta(stripped)
+    expect(loaded?.kind).toBe("task")
+    expect(loaded?.platforms).toEqual([])
+    expect(HybridLearned.markdown(loaded!)).not.toContain("## Inputs")
+  })
+
+  test("merging a micro-skill keeps what was known and adds the new platforms and failure modes", () => {
+    const first = HybridLearned.fromMicro(micro, turn, [])
+    const second = HybridLearned.fromMicro(
+      { ...micro, platforms: ["windows"], failure_modes: ["disk full"], recovery: [] },
+      { ...turn, now: 20 },
+      ["detect-os"],
+    )
+    const merged = HybridLearned.merge(first, second)
+    expect(merged.version).toBe(2)
+    expect(merged.platforms).toEqual(["linux", "windows", "macos"])
+    expect(merged.failure_modes).toEqual(["no network", "disk full"])
+    expect(merged.recovery).toEqual(["retry later"])
+    expect(merged.related).toEqual(["detect-os"])
+  })
+
+  test("a micro-skill never lists itself as related and ignores unknown platforms for matching", () => {
+    const made = HybridLearned.fromMicro({ ...micro, related: ["install-package"] }, turn, [])
+    expect(made.related).toEqual([])
+    expect(HybridLearned.match("install package software", { os: "darwin" }, [made])?.best?.skill.id).toBe(made.id)
+    expect(HybridLearned.match("install package software", { os: "freebsd" }, [made])?.best).toBeUndefined()
+  })
+
+  test("format shows a decision, a lesson and the dotted subtasks for a plan", () => {
+    const text = HybridExpert.format("pln_1", {
+      summary: "s",
+      decision: "EXPAND",
+      why: "check permissions first",
+      assumptions: [],
+      needs_user: [],
+      steps: [
+        { id: "s1", goal: "check os", command: "uname" },
+        { id: "s1.1", goal: "check version", command: "uname -r" },
+      ],
+    })
+    expect(text).toContain("(EXPAND)")
+    expect(text).toContain("Lesson: check permissions first")
+    expect(text).toContain("[s1.1] check version")
+  })
+
+  test("the local model is told to plan first and to keep the internals from the user", () => {
+    const local = HybridExpert.render(LOCAL_TEXT, { delegate: "" })
+    expect(local).toContain("Plan before you act")
+    expect(local).toContain("never your planning")
   })
 })

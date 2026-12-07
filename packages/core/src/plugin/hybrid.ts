@@ -428,6 +428,7 @@ export const Plugin = define({
           score: parsed?.score ?? null,
           reason: parsed?.reason ?? null,
           lessons: parsed?.lessons ?? [],
+          skills: parsed?.skills.map((item) => item.name) ?? [],
           feasibility: parsed?.feasibility ?? null,
           direction: parsed?.direction ?? null,
           alternatives: parsed?.alternatives ?? [],
@@ -578,6 +579,21 @@ export const Plugin = define({
                 tried,
                 earlier,
                 conversation,
+                escalation:
+                  failed || tried.some((item) => !item.ok)
+                    ? {
+                        goal: HybridExpert.redact(turn?.prompt ?? question, global.home),
+                        tools: Array.from(new Set(tried.map((item) => item.tool))),
+                        skill: turn?.skill,
+                        commands: tried.filter((item) => item.tool === "shell").length,
+                        attempts: turn?.consults ?? 0,
+                        errors: tried
+                          .filter((item) => !item.ok)
+                          .slice(-3)
+                          .map((item) => `${item.summary.slice(0, 120)}: ${HybridExpert.redact(firstLine(item.output), global.home)}`),
+                        assumptions: previous?.assumptions ?? [],
+                      }
+                    : undefined,
               }
               const first = yield* ask(HybridExpert.prompt(request), model)
               const parsed = HybridExpert.parse(first)
@@ -1128,6 +1144,39 @@ export const Plugin = define({
           })
         }
 
+        // The expert's micro-skills from this verified turn, each a small independent skill linked to the others.
+        const micro = built && verdict ? verdict.skills : []
+        if (micro.length > 0) {
+          const ids = micro.map((item) => HybridLearned.slug(item.name.replaceAll("-", " ")))
+          for (const [index, skill] of micro.entries()) {
+            const made = HybridLearned.fromMicro(
+              skill,
+              {
+                sessionID: event.sessionID,
+                turnID: turn.id,
+                prompt: turn.prompt,
+                env: { os: process.platform, shell },
+                ...(current.expert ? { expert: modelName(current.expert) } : {}),
+                summaries: turn.summaries,
+                executed: turn.executed,
+                delegated: turn.delegated,
+                now,
+              },
+              ids.filter((_, other) => other !== index),
+            )
+            const existing = learned.get(made.id)
+            const next = existing ? HybridLearned.merge(existing, made) : made
+            const file = yield* save(next)
+            yield* emit({
+              sessionID: event.sessionID,
+              turnID: turn.id,
+              actor: "skill",
+              type: existing ? "skill.merged" : "skill.created",
+              data: { skill_id: next.id, kind: "micro", path: file, version: next.version, platforms: next.platforms },
+            })
+          }
+        }
+
         yield* emit({
           sessionID: event.sessionID,
           turnID: turn.id,
@@ -1469,6 +1518,12 @@ function modelName(expert: NonNullable<Settings["expert"]>) {
 
 function newPlanID() {
   return `pln_${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`
+}
+
+// The most telling line of a command's output; the caller redacts it.
+function firstLine(output: string) {
+  const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  return (lines.find((line) => /error|not found|denied|failed|cannot|unable/i.test(line)) ?? lines.at(-1) ?? "no output").slice(0, 200)
 }
 
 function defaultShell() {

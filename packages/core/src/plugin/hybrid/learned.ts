@@ -1,6 +1,7 @@
 export * as HybridLearned from "./learned.js"
 
 import { Effect, Option, Schema } from "effect"
+import type { MicroSkill } from "./expert.js"
 
 /** Bookkeeping kept beside each learned SKILL.md, so the skill file stays plain for the model. */
 export const Meta = Schema.Struct({
@@ -28,6 +29,17 @@ export const Meta = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed({ good: 0, partial: 0, bad: 0 })),
   ),
   trace: Schema.Array(Schema.Struct({ session_id: Schema.String, turn_id: Schema.String })),
+  // The skill-storage fields below are filled for micro-skills the expert extracted; older skill files have none.
+  kind: Schema.Literals(["task", "micro"]).pipe(Schema.withDecodingDefault(Effect.succeed("task" as const))),
+  purpose: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  inputs: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  outputs: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  prerequisites: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  validation: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  failure_modes: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  recovery: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  platforms: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  related: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 })
 export type Meta = typeof Meta.Type
 
@@ -85,6 +97,60 @@ export function build(turn: Turn): Meta | undefined {
     lessons: [],
     feedback: { good: 0, partial: 0, bad: 0 },
     trace: [{ session_id: turn.sessionID, turn_id: turn.turnID }],
+    kind: "task",
+    purpose: "",
+    inputs: [],
+    outputs: [],
+    prerequisites: [],
+    validation: [],
+    failure_modes: [],
+    recovery: [],
+    platforms: [],
+    related: [],
+  }
+}
+
+/**
+ * A micro-skill the expert extracted from a turn whose steps were verified. Its steps are the expert's generalized
+ * workflow. Platform-independent skills match on any OS they list, so `env.os` is the current one when it is listed.
+ */
+export function fromMicro(skill: MicroSkill, turn: Turn, related: ReadonlyArray<string>): Meta {
+  const name = slug(skill.name.replaceAll("-", " "))
+  const platforms = unique(skill.platforms.map((item) => item.toLowerCase()))
+  return {
+    id: name,
+    name,
+    description: oneLine(`${skill.purpose || skill.name} (${platforms.join(", ") || turn.env.os})`, 300),
+    status: "candidate",
+    executor: "local",
+    env: turn.env,
+    uses: 0,
+    wins: 0,
+    losses: 0,
+    escalations: 0,
+    version: 1,
+    created: turn.now,
+    verified_at: turn.now,
+    ...(turn.expert ? { expert: turn.expert } : {}),
+    examples: [oneLine(turn.prompt, 160)],
+    steps: skill.workflow.map((item) => oneLine(item, 300)),
+    pitfalls: [],
+    summaries: [],
+    lessons: [],
+    feedback: { good: 0, partial: 0, bad: 0 },
+    trace: [{ session_id: turn.sessionID, turn_id: turn.turnID }],
+    kind: "micro",
+    purpose: oneLine(skill.purpose, 200),
+    inputs: skill.inputs,
+    outputs: skill.outputs,
+    prerequisites: skill.prerequisites,
+    validation: skill.validation,
+    failure_modes: skill.failure_modes,
+    recovery: skill.recovery,
+    platforms,
+    related: unique([...skill.related.map((item) => slug(item.replaceAll("-", " "))), ...related]).filter(
+      (item) => item !== name,
+    ),
   }
 }
 
@@ -131,6 +197,15 @@ export function merge(existing: Meta, next: Meta): Meta {
     verified_at: next.verified_at,
     escalations: existing.escalations + next.escalations,
     steps: next.steps,
+    purpose: next.purpose || existing.purpose,
+    inputs: next.inputs.length ? next.inputs : existing.inputs,
+    outputs: next.outputs.length ? next.outputs : existing.outputs,
+    prerequisites: next.prerequisites.length ? next.prerequisites : existing.prerequisites,
+    validation: next.validation.length ? next.validation : existing.validation,
+    failure_modes: unique([...existing.failure_modes, ...next.failure_modes]),
+    recovery: unique([...existing.recovery, ...next.recovery]),
+    platforms: unique([...existing.platforms, ...next.platforms]),
+    related: unique([...existing.related, ...next.related]),
     examples: unique([...existing.examples, ...next.examples]).slice(-MAX_EXAMPLES),
     pitfalls: unique([...existing.pitfalls, ...next.pitfalls]).slice(-MAX_PITFALLS),
     summaries: unique([...existing.summaries, ...next.summaries]).slice(-3),
@@ -179,11 +254,22 @@ export function markdown(meta: Meta) {
       ? ["", "The local model failed this task repeatedly. Hand it to the expert or delegate agent instead of retrying."]
       : []),
     "",
+    ...(meta.purpose ? ["", `Purpose: ${meta.purpose}`] : []),
+    ...(meta.platforms.length ? [`Supported platforms: ${meta.platforms.join(", ")}`] : []),
+    "",
     "## When to use",
     ...meta.examples.map((example) => `- "${example}"`),
+    ...section("Inputs", meta.inputs),
+    ...section("Outputs", meta.outputs),
+    ...section("Prerequisites", meta.prerequisites),
     "",
     "## Steps",
     ...meta.steps.map((step, index) => `${index + 1}. ${step}`),
+    ...section("Validation", meta.validation),
+    ...section("Failure modes", meta.failure_modes),
+    ...section("Recovery", meta.recovery),
+    ...section("Related skills", meta.related),
+    ...section("Generated from tasks", meta.kind === "micro" ? meta.examples : []),
     ...(meta.lessons.length ? ["", "## Lessons", ...meta.lessons.map((item) => `- ${item}`)] : []),
     ...(meta.pitfalls.length ? ["", "## Pitfalls", ...meta.pitfalls.map((item) => `- ${item}`)] : []),
     ...(meta.summaries.length ? ["", "## Expert notes", ...meta.summaries.map((item) => `- ${item}`)] : []),
@@ -196,7 +282,7 @@ export function match(prompt: string, env: { readonly os: string }, skills: Iter
   const words = tokens(prompt)
   if (words.size === 0) return undefined
   const scored = Array.from(skills)
-    .filter((skill) => skill.status !== "retired" && skill.env.os === env.os)
+    .filter((skill) => skill.status !== "retired" && runsOn(skill, env.os))
     .map((skill) => {
       const known = tokens([skill.name.replaceAll("-", " "), skill.description, ...skill.examples].join(" "))
       const overlap = Array.from(words).filter((word) => known.has(word)).length
@@ -209,10 +295,20 @@ export function match(prompt: string, env: { readonly os: string }, skills: Iter
   }
 }
 
+const PLATFORM_NAMES: Record<string, string> = { windows: "win32", macos: "darwin", mac: "darwin", osx: "darwin" }
+
+// A micro-skill is valid on every platform it lists, not only on the one it was learned on.
+function runsOn(skill: Meta, os: string) {
+  return skill.env.os === os || skill.platforms.some((item) => (PLATFORM_NAMES[item] ?? item) === os)
+}
+
 export function slug(text: string) {
   const words = Array.from(tokens(text)).slice(0, 6)
   return (words.length ? words.join("-") : "learned-skill").slice(0, 60)
 }
+
+const section = (title: string, items: ReadonlyArray<string>) =>
+  items.length ? ["", `## ${title}`, ...items.map((item) => `- ${item}`)] : []
 
 function verifiedSteps(executed: ReadonlyArray<Executed>) {
   return unique(executed.filter((item) => item.ok).map((item) => (item.tool === "shell" ? `\`${item.summary}\`` : `${item.tool}: ${item.summary}`)))
