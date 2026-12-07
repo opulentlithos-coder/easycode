@@ -32,6 +32,7 @@ const MAX_EMPTY_REPLIES = 2
 const MAX_CONTINUES = 3
 const MAX_DRIVES = 8
 const MAX_REPEATS = 3
+const MAX_PLAN_BLOCKS = 2
 const PLAN_PREFIX = "plan:"
 const CACHE_PREFIX = "cache:"
 const TRACE_PREFIX = "trace:"
@@ -106,8 +107,12 @@ interface Turn {
   emptyReplies: number
   /** How often it was sent back to the expert's plan because steps were not done and verified. */
   drives: number
+  /** What the turn had done when it was last sent back to the plan, so a model that ignored that is not sent again. */
+  driveMark?: string
   /** Commands that were run over and over, and already reported. */
   looped: Set<string>
+  /** How often a command was held back because the expert had not planned the turn yet. */
+  planBlocks: number
   /** How often it was sent back to finish work that the expert's review did not call done. */
   continues: number
   /** The expert's review said the goal cannot be reached, and the model was asked to tell the user why and what else to do. */
@@ -122,6 +127,8 @@ interface Turn {
 
 interface SessionState {
   consults: number
+  /** The session's model has ask_expert (the expert model itself and the delegate do not). */
+  canAsk?: boolean
   turn?: Turn
   /** Set on a delegate subagent's session: its tool calls feed the parent's turn. */
   parent?: string
@@ -260,6 +267,7 @@ export const Plugin = define({
           emptyReplies: 0,
           drives: 0,
           looped: new Set(),
+          planBlocks: 0,
           continues: 0,
           explained: false,
           delegated: false,
@@ -299,7 +307,9 @@ export const Plugin = define({
       Effect.gen(function* () {
         const current = yield* settings
         if (!current.expert) return
-        if (sameModel(event.model, current.expert) || event.agent === current.delegateAgent) {
+        const asks = !(sameModel(event.model, current.expert) || event.agent === current.delegateAgent)
+        state(event.sessionID).canAsk = asks
+        if (!asks) {
           // The expert does the work itself here; it has nobody to ask.
           delete event.tools[TOOL]
           return
@@ -740,6 +750,45 @@ export const Plugin = define({
       }),
     )
 
+    // Work is done with commands, not by opening a browser, the Store or another window that nobody is there to click.
+    yield* ctx.tool.hook("execute.before", (event) =>
+      Effect.gen(function* () {
+        const command = commandOf(event.input)
+        if (command === undefined || !opensWindow(command)) return
+        yield* emit({
+          sessionID: event.sessionID,
+          turnID: turnOf(event.sessionID)?.id,
+          actor: "plugin",
+          type: "command.blocked",
+          data: { command, reason: "opens_window" },
+        })
+        return yield* new Tool.Error({ message: WINDOW_BLOCKED })
+      }),
+    )
+
+    // The small model plans first and never executes at once: its first command of a turn waits until the expert has
+    // planned. A model that repeats the command anyway is let through, so a model that cannot plan is not stuck.
+    yield* ctx.tool.hook("execute.before", (event) =>
+      Effect.gen(function* () {
+        const turn = turnOf(event.sessionID)
+        const command = commandOf(event.input)
+        if (!turn || command === undefined || event.tool === TOOL || event.tool === ADMIN_TOOL) return
+        if (!sessions.get(event.sessionID)?.canAsk || turn.consults > 0 || turn.skill || turn.delegated) return
+        if (turn.planBlocks >= MAX_PLAN_BLOCKS) return
+        turn.planBlocks++
+        yield* emit({
+          sessionID: event.sessionID,
+          turnID: turn.id,
+          actor: "plugin",
+          type: "command.blocked",
+          data: { command, reason: "plan_first", round: turn.planBlocks },
+        })
+        return yield* new Tool.Error({
+          message: `Plan first: do not run commands yet. Call ask_expert now with the user's task as the question; it returns the plan, with a verify for every step. Then run that plan's steps in order.`,
+        })
+      }),
+    )
+
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
         const current = yield* settings
@@ -897,6 +946,7 @@ export const Plugin = define({
           const driving =
             latest !== undefined &&
             turn.drives < MAX_DRIVES &&
+            turn.driveMark !== driveMark(turn) &&
             HybridExpert.progress(latest, turn.executed).some((item) => item.status !== "done")
           const missing = afterTools
             ? !driving && HybridTranscript.unanswered(messages)
@@ -921,11 +971,19 @@ export const Plugin = define({
           }
         }
         // The expert's plan is a list of subtasks. A reply that stops before each is done and verified is not accepted: the
-        // model is sent to the first open one, with the board of what the commands that really ran have shown.
+        // model is sent to the first open one, with the board of what the commands that really ran have shown. When it
+        // did nothing since the last time (no command, no expert asked), the same board again would change nothing, so
+        // the turn moves on to be reviewed and answered instead of being sent back round after round.
         const planned = Array.from(turn.plans.entries()).at(-1)
         const board = planned ? HybridExpert.progress(planned[1], turn.executed) : []
-        if (planned && board.some((item) => item.status !== "done") && turn.drives < MAX_DRIVES) {
+        if (
+          planned &&
+          board.some((item) => item.status !== "done") &&
+          turn.drives < MAX_DRIVES &&
+          turn.driveMark !== driveMark(turn)
+        ) {
           turn.drives++
+          turn.driveMark = driveMark(turn)
           yield* ctx.session.synthetic({
             sessionID: event.sessionID,
             id: SessionMessage.ID.make(`msg_hybrid_drive_${turn.id}_${turn.drives}`),
@@ -1384,6 +1442,11 @@ export function unhappyReminder(followUp: HybridTranscript.FollowUp, prompt: str
   ].join(" ")
 }
 
+/** What a turn has done so far: the steps that ran and the experts asked. It is the same when the model did nothing new. */
+export function driveMark(turn: { readonly executed: ReadonlyArray<unknown>; readonly consults: number }) {
+  return `${turn.executed.length}:${turn.consults}`
+}
+
 /** For a model that stopped with steps of the expert's plan open: which one is next, and what it has to show. */
 export function planRequest(planID: string, board: ReadonlyArray<HybridExpert.Progress>) {
   // A step still to run or retry comes before one that only lacks its check, so one stubborn check never holds up the rest.
@@ -1548,6 +1611,24 @@ export function pathWrite(command: string) {
     /\breg(?:\.exe)?\s+add\b[^\n]*\\environment[^\n]*\/v\s+['"]?path\b/i,
     /Set-ItemProperty\b[^\n]*\benvironment\b[^\n]*-name\s+['"]?path\b/i,
   ].some((pattern) => pattern.test(command))
+}
+
+const WINDOW_BLOCKED =
+  "Blocked: do not open a browser, the Microsoft Store, Settings, File Explorer or any other window. Do it from the command line: a package manager (winget, choco, scoop on Windows; apt, dnf, pacman, brew on Linux and macOS), Invoke-WebRequest or curl to download, Get-AppxPackage or the package manager to read a version. If there is no command-line way, tell the user the exact thing to do by hand and stop."
+
+/** Whether a shell command opens a browser, the Store, Settings or a file window instead of doing the work itself. */
+export function opensWindow(command: string) {
+  return command
+    .split(/[;|\n]|&&/)
+    .map((part) => part.trim().replace(/^&\s*/, ""))
+    .some(
+      (statement) =>
+        /^(start-process|saps|start|invoke-item|ii|explorer(\.exe)?|xdg-open|gnome-open|sensible-browser|open|cmd(\.exe)?\s+\/c\s+start)\b/i.test(
+          statement,
+        ) &&
+        (/https?:\/\/|\bwww\.|\b(ms-windows-store|ms-settings|microsoft-edge):/i.test(statement) ||
+          /^(start-process|saps|start)\s+(-filepath\s+)?['"]?(chrome|msedge|firefox|iexplore|brave)\b/i.test(statement)),
+    )
 }
 
 function commandOf(input: unknown) {

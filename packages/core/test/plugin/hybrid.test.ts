@@ -1047,6 +1047,67 @@ describe("HybridPlugin.planRequest", () => {
   })
 })
 
+describe("HybridPlugin.opensWindow", () => {
+  test("a command that opens a browser, the Store or Settings is caught", () => {
+    for (const command of [
+      "Start-Process 'ms-windows-store://downloadsandupdates'",
+      "Start-Process 'https://www.microsoft.com/notepad'",
+      "start https://example.com",
+      "explorer.exe https://example.com",
+      "Start-Process chrome",
+      "Start-Process -FilePath msedge -ArgumentList 'https://example.com'",
+      "Start-Process ms-settings:windowsupdate",
+      "xdg-open https://example.com",
+      "open https://example.com",
+      "cmd /c start https://example.com",
+      "Get-AppxPackage Microsoft.WindowsNotepad; Start-Process 'ms-windows-store://downloadsandupdates'",
+    ])
+      expect(HybridPlugin.opensWindow(command)).toBe(true)
+  })
+
+  test("commands that do the work from the command line are left alone", () => {
+    for (const command of [
+      "winget upgrade --id Microsoft.WindowsNotepad --silent",
+      "winget install Google.Chrome --silent",
+      "Invoke-WebRequest https://example.com/file.zip -OutFile ./file.zip",
+      "curl -L https://example.com/file.tar.gz -o file.tar.gz",
+      "Get-AppxPackage -Name Microsoft.WindowsNotepad | Select-Object Name,Version",
+      "Start-Process -FilePath ./setup.exe -ArgumentList '/S' -Wait",
+      "git clone https://github.com/a/b",
+      "sudo apt-get install -y curl",
+      "& ./.venv/Scripts/python.exe --version",
+    ])
+      expect(HybridPlugin.opensWindow(command)).toBe(false)
+  })
+})
+
+describe("command-line only rule in the prompts", () => {
+  test("the local model and the expert are told to work from the command line", () => {
+    const local = HybridExpert.render(LOCAL_TEXT, { delegate: "" })
+    expect(local).toContain("Do everything from the command line")
+    expect(local).toContain("Never open a browser")
+    const expert = HybridExpert.prompt({ environment: env, question: "q" })
+    expect(expert).toContain("Plan only command-line work")
+    expect(expert).toContain("Never plan a step that opens a browser")
+  })
+})
+
+describe("HybridPlugin.driveMark", () => {
+  const step = { tool: "shell", summary: "x --version", ok: true }
+
+  test("is the same while the model runs nothing and asks nobody, so it is not sent to the plan again", () => {
+    expect(HybridPlugin.driveMark({ executed: [step], consults: 2 })).toBe(
+      HybridPlugin.driveMark({ executed: [step], consults: 2 }),
+    )
+  })
+
+  test("changes when a step ran or the expert was asked", () => {
+    const before = HybridPlugin.driveMark({ executed: [step], consults: 2 })
+    expect(HybridPlugin.driveMark({ executed: [step, step], consults: 2 })).not.toBe(before)
+    expect(HybridPlugin.driveMark({ executed: [step], consults: 3 })).not.toBe(before)
+  })
+})
+
 describe("HybridTranscript.unanswered", () => {
   const user = (text: string): SessionMessage.Info => ({ type: "user", text }) as unknown as SessionMessage.Info
   const assistant = (...content: unknown[]): SessionMessage.Info =>
