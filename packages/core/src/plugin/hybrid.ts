@@ -11,7 +11,7 @@ import { Tool } from "@opencode/schema/tool"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { createHash } from "crypto"
-import { Cause, Clock, Effect, Option, Schema, Stream } from "effect"
+import { Cause, Clock, Effect, Option, Schema, Scope, Stream } from "effect"
 import os from "os"
 import path from "path"
 import { Config } from "../config.js"
@@ -29,10 +29,16 @@ const CACHE_TTL = 30 * DAY
 const CONTEXT_LIMIT = 4_000
 const MAX_NUDGES = 3
 const MAX_EMPTY_REPLIES = 2
-const MAX_CONTINUES = 3
-const MAX_DRIVES = 8
+// No cap: the expert keeps improving the plan until the work is verified or it says, with evidence, that it cannot be done.
+// A round that changes nothing still ends: drives need new progress (driveMark) and an impossible plan stops the loop.
+const MAX_CONTINUES = Number.POSITIVE_INFINITY
+const MAX_DRIVES = Number.POSITIVE_INFINITY
 const MAX_REPEATS = 3
 const MAX_PLAN_BLOCKS = 2
+// The expert may be asked without limit while the work moves, but not when round after round the model runs nothing.
+const MAX_IDLE_ROUNDS = 4
+// A model that keeps sending commands to `execute` is let through after this many refusals, so it is never stuck.
+const MAX_TOOL_BLOCKS = 12
 const PLAN_PREFIX = "plan:"
 const CACHE_PREFIX = "cache:"
 const TRACE_PREFIX = "trace:"
@@ -73,6 +79,30 @@ const Input = Schema.Struct({
 })
 
 export const ADMIN_TOOL = "run_as_admin"
+
+// What the smaller model needs to do a task. The other tools (automation, artifacts, worktrees, image and video
+// generation...) cost about nine thousand prompt tokens and a small model only gets confused by them. `execute` stays
+// because it is how the built-in tools are reached when Code Mode is on.
+export const LOCAL_TOOLS = [
+  "shell",
+  "read",
+  "edit",
+  "write",
+  "glob",
+  "grep",
+  "webfetch",
+  "websearch",
+  "question",
+  "execute",
+  TOOL,
+  ADMIN_TOOL,
+]
+
+/** The tool names the smaller model keeps; the delegate subagent tool stays only when a delegate agent is set. */
+export function localTools(tools: ReadonlyArray<string>, allowed: ReadonlyArray<string>, delegate: boolean) {
+  if (allowed.includes("*")) return [...tools]
+  return tools.filter((name) => allowed.includes(name) || (delegate && name === "subagent"))
+}
 
 const AdminInput = Schema.Struct({
   command: Schema.String.annotate({
@@ -117,6 +147,10 @@ interface Turn {
   looped: Set<string>
   /** How often a command was held back because the expert had not planned the turn yet. */
   planBlocks: number
+  toolBlocks: number
+  // Review rounds in a row that ran no new command, and how many steps had run when the last round began.
+  idleRounds: number
+  stallMark: number
   /** How often it was sent back to finish work that the expert's review did not call done. */
   continues: number
   /** The expert's review said the goal cannot be reached, and the model was asked to tell the user why and what else to do. */
@@ -133,6 +167,8 @@ interface SessionState {
   consults: number
   /** The session's model has ask_expert (the expert model itself and the delegate do not). */
   canAsk?: boolean
+  /** The model has a direct `shell` tool; without one, commands run inside Code Mode's `execute` as `tools.shell`. */
+  directShell?: boolean
   turn?: Turn
   /** Set on a delegate subagent's session: its tool calls feed the parent's turn. */
   parent?: string
@@ -242,7 +278,7 @@ export const Plugin = define({
           return
         }
         const env = environment()
-        const found = HybridLearned.match(event.prompt.text, env, learned.values())
+        const found = current.reuseSkills ? HybridLearned.match(event.prompt.text, env, learned.values()) : undefined
         const skill = found?.best?.skill
         const now = yield* Clock.currentTimeMillis
         const previous = state(event.sessionID).previous
@@ -272,6 +308,9 @@ export const Plugin = define({
           drives: 0,
           looped: new Set(),
           planBlocks: 0,
+          toolBlocks: 0,
+          idleRounds: 0,
+          stallMark: 0,
           continues: 0,
           explained: false,
           delegated: false,
@@ -306,6 +345,52 @@ export const Plugin = define({
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("hybrid turn start failed", { cause }))),
     )
 
+    // At the full trace level, everything sent to the model and everything it answers is recorded, so what happens behind
+    // the scenes can be read: the whole prompt and tool list, then its text, its reasoning and its tool calls.
+    const scope = yield* Scope.Scope
+    yield* ctx.session.hook("http.request", (event) =>
+      Effect.gen(function* () {
+        if ((yield* levelOf(event.sessionID)) !== "full") return
+        const body = yield* Effect.promise(() => event.request.clone().text()).pipe(Effect.orElseSucceed(() => ""))
+        yield* emit({
+          sessionID: event.sessionID,
+          turnID: turnOf(event.sessionID)?.id,
+          actor: "local",
+          type: "llm.request",
+          data: { kind: event.kind, model: event.model, url: event.request.url, ...summarizeRequest(body) },
+        })
+      }).pipe(Effect.catchCause((cause) => Effect.logWarning("hybrid request trace failed", { cause }))),
+    )
+    yield* ctx.session.hook("http.response", (event) =>
+      Effect.gen(function* () {
+        if ((yield* levelOf(event.sessionID)) !== "full" || !event.response.body) return
+        // One copy goes on to the session untouched; the other is read in the background so nothing waits for it.
+        const [forSession, forTrace] = event.response.body.tee()
+        const status = event.response.status
+        event.response = new Response(forSession, { status, headers: event.response.headers })
+        const started = yield* Clock.currentTimeMillis
+        const turnID = turnOf(event.sessionID)?.id
+        yield* Effect.promise(() => new Response(forTrace).text()).pipe(
+          Effect.flatMap((text) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.flatMap((ended) =>
+                emit({
+                  sessionID: event.sessionID,
+                  turnID,
+                  actor: "local",
+                  type: "llm.response",
+                  durationMs: ended - started,
+                  data: { kind: event.kind, status, ...summarizeResponse(text) },
+                }),
+              ),
+            ),
+          ),
+          Effect.catchCause((cause) => Effect.logWarning("hybrid response trace failed", { cause })),
+          Effect.forkIn(scope),
+        )
+      }).pipe(Effect.catchCause((cause) => Effect.logWarning("hybrid response hook failed", { cause }))),
+    )
+
     // Every step: the consult rules and any learned skill for the session's model, plus a one-time reminder.
     yield* ctx.session.hook("context", (event) =>
       Effect.gen(function* () {
@@ -313,17 +398,23 @@ export const Plugin = define({
         if (!current.expert) return
         const asks = !(sameModel(event.model, current.expert) || event.agent === current.delegateAgent)
         state(event.sessionID).canAsk = asks
+        state(event.sessionID).directShell = "shell" in event.tools
         if (!asks) {
           // The expert does the work itself here; it has nobody to ask.
           delete event.tools[TOOL]
           return
         }
+        const keep = new Set(localTools(Object.keys(event.tools), current.localTools, Boolean(current.delegateAgent)))
+        Object.keys(event.tools)
+          .filter((name) => !keep.has(name))
+          .forEach((name) => delete event.tools[name])
         const turn = turnOf(event.sessionID)
         const skill = turn?.skill ? learned.get(turn.skill) : undefined
         event.system.push(
           SystemPart.make(
             [
               HybridExpert.render(LOCAL, {
+                toolRules: toolRules("shell" in event.tools),
                 delegate: current.delegateAgent
                   ? `\n- If a task still fails after the expert's corrected steps, hand it to the "${current.delegateAgent}" subagent with the subagent tool. Give it the goal, the plan so far and the failing output.`
                   : "",
@@ -381,9 +472,12 @@ export const Plugin = define({
 
     // The whole chat of the session, read from its stored messages so that it includes the model's last answer. Empty
     // when it can't be read: the expert then works from the rest of what it is sent.
-    const conversationOf = Effect.fn("HybridPlugin.conversationOf")(function* (sessionID: Session.ID) {
+    const conversationOf = Effect.fn("HybridPlugin.conversationOf")(function* (
+      sessionID: Session.ID,
+      caps: HybridTranscript.Caps = HybridTranscript.SHORT,
+    ) {
       const messages = yield* ctx.session.context({ sessionID }).pipe(Effect.orElseSucceed(() => []))
-      return HybridExpert.redact(HybridTranscript.render(messages), global.home)
+      return HybridExpert.redact(HybridTranscript.render(messages, caps), global.home)
     })
 
     // The expert judges a finished turn from its real tool output; undefined when it can't.
@@ -394,7 +488,8 @@ export const Plugin = define({
     ) {
       const model = modelRef(expert)
       const started = yield* Clock.currentTimeMillis
-      const conversation = yield* conversationOf(sessionID)
+      // The review writes the skills, so it reads the whole chat with every command and output in full.
+      const conversation = yield* conversationOf(sessionID, HybridTranscript.FULL)
       const skill = turn.skill ? learned.get(turn.skill) : undefined
       const askReview = (retry: boolean) =>
         ask(
@@ -786,6 +881,29 @@ export const Plugin = define({
       }),
     )
 
+    // A small model writes PowerShell or child_process code into the JavaScript-only `execute` tool and fails again and
+    // again. Such a call is refused and the model gets the exact `shell` call to make instead.
+    yield* ctx.tool.hook("execute.before", (event) =>
+      Effect.gen(function* () {
+        const turn = turnOf(event.sessionID)
+        const code = isRecord(event.input) && typeof event.input.code === "string" ? event.input.code : undefined
+        if (!turn || event.tool !== "execute" || code === undefined || !misusedExecute(code)) return
+        if (turn.toolBlocks >= MAX_TOOL_BLOCKS) return
+        turn.toolBlocks++
+        const plan = Array.from(turn.plans.values()).at(-1)
+        const ran = turn.executed.filter((item) => item.tool === "shell").map((item) => item.summary)
+        const next = plan ? HybridExpert.followPlan(plan, ran, "").next : undefined
+        yield* emit({
+          sessionID: event.sessionID,
+          turnID: turn.id,
+          actor: "plugin",
+          type: "command.blocked",
+          data: { command: code.slice(0, 300), reason: "wrong_tool", round: turn.toolBlocks },
+        })
+        return yield* new Tool.Error({ message: executeBlocked(next) })
+      }),
+    )
+
     // The small model plans first and never executes at once: its first command of a turn waits until the expert has
     // planned. A model that repeats the command anyway is let through, so a model that cannot plan is not stuck.
     yield* ctx.tool.hook("execute.before", (event) =>
@@ -907,7 +1025,7 @@ export const Plugin = define({
           const follow = HybridExpert.followPlan(plan, ran, command)
           if (!follow.onPlan && follow.next) {
             turn.nudges++
-            turn.reminder = `That command is not in the expert's plan. Follow the plan exactly: run step [${follow.next.id}] next, as written: ${follow.next.command}`
+            turn.reminder = `That command is not in the expert's plan. Follow the plan exactly: for step [${follow.next.id}] next, ${shellCall(follow.next.command ?? "", sessions.get(event.sessionID)?.directShell ?? true)}`
             yield* emit({
               sessionID: event.sessionID,
               turnID: turn.id,
@@ -1026,7 +1144,7 @@ export const Plugin = define({
           yield* ctx.session.synthetic({
             sessionID: event.sessionID,
             id: SessionMessage.ID.make(`msg_hybrid_drive_${turn.id}_${turn.drives}`),
-            text: planRequest(planned[0], board),
+            text: planRequest(planned[0], board, turn.idleRounds, sessions.get(event.sessionID)?.directShell ?? true),
             description: "Hybrid advisor: steps of the plan are not done yet",
             metadata: { source: "hybrid", turnID: turn.id },
           })
@@ -1108,6 +1226,33 @@ export const Plugin = define({
           })
           return
         }
+        // Round after round with no command run: asking the expert again changes nothing, so the user is told what is left.
+        if (
+          verdict &&
+          verdict.verdict !== "success" &&
+          verdict.feasibility !== "not_possible" &&
+          turn.idleRounds >= MAX_IDLE_ROUNDS &&
+          !turn.explained
+        ) {
+          turn.explained = true
+          turn.finished = false
+          const open = Array.from(turn.plans.values()).at(-1)?.steps ?? []
+          yield* ctx.session.synthetic({
+            sessionID: event.sessionID,
+            id: SessionMessage.ID.make(`msg_hybrid_stalled_${turn.id}`),
+            text: stalledRequest(turn.idleRounds, open),
+            description: "Hybrid advisor: no command ran for several rounds",
+            metadata: { source: "hybrid", turnID: turn.id },
+          })
+          yield* emit({
+            sessionID: event.sessionID,
+            turnID: turn.id,
+            actor: "plugin",
+            type: "review.stalled",
+            data: { idle_rounds: turn.idleRounds, reason: verdict.reason },
+          })
+          return
+        }
         // The latest plan may say the goal cannot be reached: that is the one reason to stop before it is solved.
         const lastPlan = Array.from(turn.plans.values()).at(-1)
         if (
@@ -1115,9 +1260,12 @@ export const Plugin = define({
           verdict.verdict !== "success" &&
           verdict.feasibility !== "not_possible" &&
           turn.continues < MAX_CONTINUES &&
+          turn.idleRounds < MAX_IDLE_ROUNDS &&
           !lastPlan?.impossible
         ) {
           turn.continues++
+          turn.idleRounds = turn.executed.length === turn.stallMark ? turn.idleRounds + 1 : 0
+          turn.stallMark = turn.executed.length
           turn.finished = false
           // The small model may never ask the expert on its own, so the plugin asks for it, with the review's findings, and
           // hands the model the answer to carry out. Only when the budget is used up does the model get the review alone.
@@ -1241,8 +1389,9 @@ export const Plugin = define({
           })
         }
 
-        // The expert's micro-skills from this verified turn, each a small independent skill linked to the others.
-        const micro = built && verdict ? verdict.skills : []
+        // The expert's micro-skills, each a small independent skill linked to the others. A sub-task that was proven by real
+        // output is worth keeping even when the whole turn failed or is partial, so this does not wait for a task skill.
+        const micro = verdict ? verdict.skills : []
         if (micro.length > 0) {
           const ids = micro.map((item) => HybridLearned.slug(item.name.replaceAll("-", " ")))
           for (const [index, skill] of micro.entries()) {
@@ -1385,6 +1534,8 @@ export interface Settings {
   readonly delegateAgent?: string
   readonly perTurn: number
   readonly perSession: number
+  readonly reuseSkills: boolean
+  readonly localTools: ReadonlyArray<string>
   readonly escalateAfter: number
   readonly learn: boolean
   readonly skillsDirectory: string
@@ -1407,8 +1558,10 @@ export function readSettings(entries: ReadonlyArray<Entry>, data: string): Setti
   return {
     ...(expert ? { expert } : {}),
     ...(delegateAgent ? { delegateAgent } : {}),
-    perTurn: last("max_consults_per_turn") ?? 3,
-    perSession: last("max_consults_per_session") ?? 10,
+    perTurn: last("max_consults_per_turn") ?? Number.POSITIVE_INFINITY,
+    perSession: last("max_consults_per_session") ?? Number.POSITIVE_INFINITY,
+    reuseSkills: last("reuse_skills") ?? true,
+    localTools: last("local_tools") ?? LOCAL_TOOLS,
     escalateAfter: last("escalate_after") ?? 2,
     learn: last("learn") ?? true,
     skillsDirectory: last("skills_directory") ?? path.join(data, "hybrid", "skills"),
@@ -1487,24 +1640,41 @@ export function driveMark(turn: { readonly executed: ReadonlyArray<unknown>; rea
 }
 
 /** For a model that stopped with steps of the expert's plan open: which one is next, and what it has to show. */
-export function planRequest(planID: string, board: ReadonlyArray<HybridExpert.Progress>) {
+export function planRequest(
+  planID: string,
+  board: ReadonlyArray<HybridExpert.Progress>,
+  idleRounds = 0,
+  directShell = true,
+) {
   // A step still to run or retry comes before one that only lacks its check, so one stubborn check never holds up the rest.
   const next =
     board.find((item) => item.status === "pending" || item.status === "failed") ??
     board.find((item) => item.status !== "done")
   if (!next) return ""
   const step = next.step
+  const admin = HybridExpert.needsAdmin(step)
   const todo =
     next.status === "unverified"
-      ? `its command ran, but its verify did not: run ${step.verify}`
+      ? `its command ran, but its verify did not: ${step.verify ? shellCall(step.verify, directShell) : "run its verify"}`
       : next.status === "failed"
         ? `it failed: call ask_expert with plan_id "${planID}" and failed_step (command and output), then run what it says`
-        : `${HybridExpert.needsAdmin(step) ? "call the run_as_admin tool (it asks the user first) with" : "run"} ${step.command ?? "it"}${step.verify ? ` and then ${step.verify}` : ""}`
+        : `${
+            step.command
+              ? admin
+                ? `call the run_as_admin tool (it asks the user first) with the command ${step.command}`
+                : shellCall(step.command, directShell)
+              : "run it"
+          }${step.verify ? ` and then ${shellCall(step.verify, directShell)}` : ""}`
   return [
     "You stopped, but these steps of the expert's plan are not done and verified yet (a step is done only when its verify command ran and passed):",
     HybridExpert.boardText(board),
     `Next is [${step.id}] ${step.goal}: ${todo}.`,
     "Run it with your tools now, read the real output, and continue with the open steps in order. Do not answer with an explanation: only when every step is done, tell the user what was done.",
+    ...(idleRounds > 0
+      ? [
+          `You have answered ${idleRounds} time(s) in text and ran no command. Do not write text now: reply with the tool call only, exactly as described above.`,
+        ]
+      : []),
   ].join("\n")
 }
 
@@ -1525,6 +1695,19 @@ export function continueRequest(review: {
       : []),
     "If the user asked you to do something on this machine, finish it now: call ask_expert for the exact commands (the whole chat is sent with it), run them with your tools, and check the real output. If they only asked a question, answer it now in the chat, from what you found.",
     "If what is missing needs admin rights, run that expert step with the run_as_admin tool: it asks the user for permission and Windows shows its own prompt. Never rewrite the saved PATH with shell. If the user refuses, or it is a restart or another step you cannot do yourself, do not hunt for workarounds: tell the user plainly what is left and the exact command for them to run, and stop.",
+    ANSWER_IN_CHAT,
+  ].join("\n")
+}
+
+/** For a model that ran no command for several rounds: tell the user what is left and the commands to run by hand. */
+export function stalledRequest(
+  rounds: number,
+  steps: ReadonlyArray<{ readonly id: string; readonly goal: string; readonly command?: string }>,
+) {
+  return [
+    `The expert was asked again and again (${rounds} rounds) and you ran no command, so asking more changes nothing. Stop here.`,
+    "Tell the user plainly, in the chat, in English or Roman Hinglish, that you could not run the commands yourself. Give them these commands to run in PowerShell themselves, in order:",
+    ...steps.flatMap((step) => (step.command ? [`[${step.id}] ${step.goal}: ${step.command}`] : [])),
     ANSWER_IN_CHAT,
   ].join("\n")
 }
@@ -1558,7 +1741,7 @@ export function expertContinue(
 
 // A small model that is told to keep working on a plain question starts to edit files or to load an unrelated skill.
 const ANSWER_IN_CHAT =
-  "Give the answer in the chat, in the language the user wrote in. Do not write or edit any file, and do not load a skill, unless the user asked for that."
+  "Give the answer in the chat, in English or Roman Hinglish (Hindi in English letters), never Devanagari script or formal Hindi. Do not write or edit any file, and do not load a skill, unless the user asked for that."
 
 /** For a model that ran tools and stopped without telling the user anything. */
 export function answerRequest(prompt: string) {
@@ -1652,6 +1835,60 @@ export function pathWrite(command: string) {
   ].some((pattern) => pattern.test(command))
 }
 
+/**
+ * Whether a Code Mode program is a raw command or a program that cannot run here: it calls no `tools.*` function (so it is
+ * PowerShell or plain text), or it reaches for child_process, Bun.spawn, Bun.shell, process or require, which the runtime lacks.
+ */
+export function misusedExecute(code: string) {
+  return !/\btools\s*\./.test(code) || /\b(child_process|Bun\s*\.\s*(spawn|shell|\$)|process\s*\.|require\s*\()/.test(code)
+}
+
+/**
+ * How the model runs a shell command: with its `shell` tool when it has one. Otherwise `shell` only exists inside Code
+ * Mode, so the call is an `execute` program with the command as a string (JSON.stringify makes it a valid JS literal).
+ */
+export function shellCall(command: string, directShell: boolean) {
+  return directShell
+    ? `call the shell tool with the command: ${command}`
+    : `call the execute tool with exactly this code: return await tools.shell({ command: ${JSON.stringify(command)} })`
+}
+
+/** The tool rules at the top of the local prompt, for a model that has a `shell` tool and for one that only has `execute`. */
+export function toolRules(directShell: boolean) {
+  const example = "Test-Path 'C:/Program Files (x86)/Winamp/winamp.exe'"
+  return (
+    directShell
+      ? [
+          "TOOL RULES (read first, always follow):",
+          "1. Run every command (winget, pip, npm, git, Test-Path, Get-ChildItem, any PowerShell) with the `shell` tool.",
+          "2. When the expert gives a step with a command, run exactly that command with the `shell` tool. Do not change it and do not run a different one.",
+          "3. If a tool call fails, read the error, call ask_expert, and run what it says.",
+          "Example of a correct call:",
+          "  tool: shell",
+          `  command: ${example}`,
+        ]
+      : [
+          "TOOL RULES (read first, always follow):",
+          "1. You have no `shell` tool. Every command (winget, pip, npm, git, Test-Path, Get-ChildItem, any PowerShell) runs inside the `execute` tool, as JavaScript that calls `tools.shell`.",
+          "2. Always use exactly this shape and change only the command text:",
+          "  tool: execute",
+          `  code: return await tools.shell({ command: ${JSON.stringify(example)} })`,
+          "3. Never write PowerShell as the code itself, never import child_process, and never use Bun.spawn, Bun.shell or process.",
+          "4. When the expert gives a step with a command, put exactly that command in the string.",
+          "5. If a call fails, read the error, call ask_expert, and use the shape above.",
+        ]
+  ).join("\n")
+}
+
+export function executeBlocked(next: { readonly id: string; readonly command?: string } | undefined) {
+  return [
+    "Blocked: `execute` runs JavaScript that calls `tools.*`; it cannot run PowerShell, child_process, Bun.spawn or process. Commands go through `tools.shell`.",
+    next?.command
+      ? `Call execute again with exactly this code (step [${next.id}] of the expert's plan): return await tools.shell({ command: ${JSON.stringify(next.command)} })`
+      : "Use this shape: return await tools.shell({ command: \"...\" }). If you do not know the command, call ask_expert.",
+  ].join("\n")
+}
+
 const WINDOW_BLOCKED =
   "Blocked: do not open a browser, the Microsoft Store, Settings, File Explorer or any other window. Do it from the command line: a package manager (winget, choco, scoop on Windows; apt, dnf, pacman, brew on Linux and macOS), Invoke-WebRequest or curl to download, Get-AppxPackage or the package manager to read a version. If there is no command-line way, tell the user the exact thing to do by hand and stop."
 
@@ -1686,6 +1923,74 @@ function exitCodeOf(output: unknown) {
 
 const EMPTY_PROGRAM =
   'The program called no tool and returned nothing. A function that is only defined never runs: write the statements at the top level, such as `const r = await tools.shell({ command: "..." }); return r`, without wrapping them in a function.'
+
+/** What was sent to a model: the whole body, plus the counts that say how big it is and which tools it listed. */
+export function summarizeRequest(text: string) {
+  const body = parseJson(text)
+  if (!isRecord(body)) return { body: text, chars: text.length }
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  const tools = Array.isArray(body.tools) ? body.tools : []
+  return {
+    chars: text.length,
+    message_count: messages.length,
+    tool_count: tools.length,
+    tool_names: tools.flatMap((tool) => (isRecord(tool) && isRecord(tool.function) ? [String(tool.function.name)] : [])),
+    body,
+  }
+}
+
+/**
+ * What a model answered, read from its streamed chunks: the text, the reasoning (what it "thought" before answering), the
+ * tool calls with their arguments, why it stopped and how many tokens it used. A reply that is only reasoning shows up
+ * here as empty text next to a long reasoning, which is the case that looks like "the model said nothing".
+ */
+export function summarizeResponse(text: string) {
+  const chunks = text
+    .split("\n")
+    .filter((line) => line.startsWith("data:") && !line.includes("[DONE]"))
+    .map((line) => parseJson(line.slice(5).trim()))
+    .filter(isRecord)
+  if (chunks.length === 0) return { raw: text }
+  const calls = new Map<number, { name: string; arguments: string }>()
+  const content: string[] = []
+  const reasoning: string[] = []
+  let finish: unknown = null
+  let usage: unknown = null
+  chunks.forEach((chunk) => {
+    if (chunk.usage) usage = chunk.usage
+    const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined
+    if (!isRecord(choice)) return
+    if (choice.finish_reason) finish = choice.finish_reason
+    const delta = isRecord(choice.delta) ? choice.delta : isRecord(choice.message) ? choice.message : undefined
+    if (!delta) return
+    if (typeof delta.content === "string") content.push(delta.content)
+    const thought = delta.reasoning ?? delta.reasoning_content
+    if (typeof thought === "string") reasoning.push(thought)
+    if (Array.isArray(delta.tool_calls))
+      delta.tool_calls.forEach((call, position) => {
+        if (!isRecord(call)) return
+        const index = typeof call.index === "number" ? call.index : position
+        const fn = isRecord(call.function) ? call.function : {}
+        const known = calls.get(index) ?? { name: "", arguments: "" }
+        calls.set(index, {
+          name: known.name + (typeof fn.name === "string" ? fn.name : ""),
+          arguments: known.arguments + (typeof fn.arguments === "string" ? fn.arguments : ""),
+        })
+      })
+  })
+  return {
+    content: content.join(""),
+    reasoning: reasoning.join(""),
+    tool_calls: Array.from(calls.values()),
+    finish_reason: finish,
+    usage,
+    chunks: chunks.length,
+  }
+}
+
+function parseJson(text: string): unknown {
+  return Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(text).pipe(Option.getOrUndefined)
+}
 
 /**
  * A Code Mode program that fails to parse or throws still completes as a tool call, and its output has no exit code,

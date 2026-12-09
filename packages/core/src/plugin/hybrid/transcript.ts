@@ -2,18 +2,30 @@ export * as HybridTranscript from "./transcript.js"
 
 import type { SessionMessage } from "@opencode/schema/session-message"
 
-const TOTAL = 14_000
-const USER = 600
-const ASSISTANT = 800
-const INPUT = 200
-const RESULT = 400
+export interface Caps {
+  readonly total: number
+  readonly user: number
+  readonly assistant: number
+  readonly input: number
+  readonly result: number
+}
+
+/** What the expert reads when it only advises on the next step. */
+export const SHORT: Caps = { total: 14_000, user: 600, assistant: 800, input: 200, result: 400 }
+
+/**
+ * What the expert reads when it judges a finished turn and writes skills from it: every command and its output almost
+ * in full, so that a skill is made from what really ran. The caps only keep a runaway output from filling the prompt.
+ */
+export const FULL: Caps = { total: 120_000, user: 4_000, assistant: 6_000, input: 4_000, result: 6_000 }
 
 /**
  * The whole chat so far as one line per thing said or run, oldest first, for the expert to read: what the user wants,
  * what the smaller model answered, what it ran and what came back. When it is too long the oldest lines are dropped.
  */
-export function render(messages: ReadonlyArray<SessionMessage.Info>, limit = TOTAL) {
-  const lines = messages.flatMap(linesOf)
+export function render(messages: ReadonlyArray<SessionMessage.Info>, caps: Caps = SHORT) {
+  const limit = caps.total
+  const lines = messages.flatMap((message) => linesOf(message, caps))
   // The first line from which everything after it fits; the lines before it are the oldest and are dropped.
   const start = lines
     .map((_, index) => lines.slice(index).reduce((sum, line) => sum + line.length + 1, 0))
@@ -100,25 +112,25 @@ function similar(left: string, right: string) {
   return total > 0 && shared / total >= 0.6
 }
 
-function linesOf(message: SessionMessage.Info): string[] {
-  if (message.type === "user") return [`USER: ${head(message.text, USER)}`]
+function linesOf(message: SessionMessage.Info, caps: Caps): string[] {
+  if (message.type === "user") return [`USER: ${head(message.text, caps.user)}`]
   if (message.type !== "assistant") return []
   return message.content.flatMap((part) => {
-    if (part.type === "text") return part.text.trim() ? [`ASSISTANT: ${head(part.text, ASSISTANT)}`] : []
+    if (part.type === "text") return part.text.trim() ? [`ASSISTANT: ${head(part.text, caps.assistant)}`] : []
     if (part.type !== "tool") return []
     const input = typeof part.state.input === "string" ? part.state.input : JSON.stringify(part.state.input)
     const command = typeof part.state.input === "object" && typeof part.state.input.command === "string" ? part.state.input.command : input
-    return [`TOOL ${part.name}: ${head(command, INPUT)}`, `RESULT: ${resultOf(part.state)}`]
+    return [`TOOL ${part.name}: ${head(command, caps.input)}`, `RESULT: ${resultOf(part.state, caps.result)}`]
   })
 }
 
-function resultOf(state: SessionMessage.ToolState) {
+function resultOf(state: SessionMessage.ToolState, size: number) {
   if (state.status === "streaming" || state.status === "running") return "(not finished)"
   const text = (state.content ?? [])
     .flatMap((item) => (item.type === "text" ? [item.text] : []))
     .join(" ")
-  if (state.status === "error") return `(error) ${tail(state.error.message, RESULT)} ${tail(text, RESULT)}`.trim()
-  return text.trim() ? tail(text, RESULT) : "(no output)"
+  if (state.status === "error") return `(error) ${tail(state.error.message, size)} ${tail(text, size)}`.trim()
+  return text.trim() ? tail(text, size) : "(no output)"
 }
 
 const flat = (text: string) => text.replace(/\s+/g, " ").trim()

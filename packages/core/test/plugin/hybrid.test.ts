@@ -584,7 +584,7 @@ describe("HybridTranscript", () => {
 
   test("drops the oldest lines when the chat is too long", () => {
     const messages = Array.from({ length: 30 }, (_, index) => user(`message number ${index}`))
-    const text = HybridTranscript.render(messages, 200)
+    const text = HybridTranscript.render(messages, { ...HybridTranscript.SHORT, total: 200 })
     expect(text.split("\n")[0]).toMatch(/^\[\d+ earlier lines omitted\]$/)
     expect(text).toContain("message number 29")
     expect(text).not.toContain("message number 0\n")
@@ -880,14 +880,33 @@ describe("HybridPlugin.selfCheckRequest", () => {
   })
 })
 
+describe("HybridPlugin.localTools", () => {
+  const all = ["shell", "read", "automation_create", "opencode_artifact_create", "experimental_image_generate", "subagent", "ask_expert", "run_as_admin", "execute"]
+
+  test("hides every tool the smaller model does not need", () => {
+    expect(HybridPlugin.localTools(all, HybridPlugin.LOCAL_TOOLS, false)).toEqual(["shell", "read", "ask_expert", "run_as_admin", "execute"])
+  })
+
+  test("keeps the subagent tool only when a delegate agent is set", () => {
+    expect(HybridPlugin.localTools(all, HybridPlugin.LOCAL_TOOLS, true)).toContain("subagent")
+    expect(HybridPlugin.localTools(all, HybridPlugin.LOCAL_TOOLS, false)).not.toContain("subagent")
+  })
+
+  test("a wildcard keeps every tool", () => {
+    expect(HybridPlugin.localTools(all, ["*"], false)).toEqual(all)
+  })
+})
+
 describe("HybridPlugin.readSettings", () => {
   const document = (hybrid: ConfigExperimental.Info["hybrid"]) =>
     new Document({ type: "document", info: new Info({ experimental: new ConfigExperimental.Info({ hybrid }) }) })
 
   test("uses defaults when nothing is configured", () => {
     expect(HybridPlugin.readSettings([], "/data")).toEqual({
-      perTurn: 3,
-      perSession: 10,
+      perTurn: Number.POSITIVE_INFINITY,
+      perSession: Number.POSITIVE_INFINITY,
+      reuseSkills: true,
+      localTools: HybridPlugin.LOCAL_TOOLS,
       escalateAfter: 2,
       learn: true,
       skillsDirectory: path.join("/data", "hybrid", "skills"),
@@ -895,6 +914,14 @@ describe("HybridPlugin.readSettings", () => {
       humanFeedback: "manual",
       retentionDays: 30,
     })
+  })
+
+  test("local_tools replaces the default tools of the smaller model", () => {
+    expect(HybridPlugin.readSettings([document({ local_tools: ["shell"] })], "/data").localTools).toEqual(["shell"])
+  })
+
+  test("reuse_skills false turns off existing skills", () => {
+    expect(HybridPlugin.readSettings([document({ reuse_skills: false })], "/data").reuseSkills).toBe(false)
   })
 
   test("reads each field from the last document that sets it", () => {
@@ -1024,11 +1051,11 @@ describe("HybridPlugin.planRequest", () => {
   test("names the first open step and its command", () => {
     const text = request([])
     expect(text).toContain("[pending] s1")
-    expect(text).toContain("run winget install X and then x --version")
+    expect(text).toContain("call the shell tool with the command: winget install X and then call the shell tool with the command: x --version")
   })
 
   test("an unverified step asks for its verify only", () => {
-    expect(request([{ tool: "shell", summary: "winget install X", ok: true }])).toContain("run x --version")
+    expect(request([{ tool: "shell", summary: "winget install X", ok: true }])).toContain("call the shell tool with the command: x --version")
   })
 
   test("a failed step goes back to the expert", () => {
@@ -1517,5 +1544,107 @@ describe("hierarchical agent system", () => {
     const local = HybridExpert.render(LOCAL_TEXT, { delegate: "" })
     expect(local).toContain("Plan before you act")
     expect(local).toContain("never your planning")
+  })
+})
+
+describe("HybridPlugin execute misuse", () => {
+  test("a raw PowerShell command or a program with no tools call is misuse", () => {
+    expect(HybridPlugin.misusedExecute("Test-Path 'C:/Program Files (x86)/Winamp/winamp.exe'")).toBe(true)
+    expect(HybridPlugin.misusedExecute('const r = await tools.shell({ command: "winget list" }); return r')).toBe(false)
+  })
+
+  test("child_process, Bun.spawn and process are misuse even beside tools", () => {
+    expect(HybridPlugin.misusedExecute('import { exec } from "child_process"; await tools.shell({})')).toBe(true)
+    expect(HybridPlugin.misusedExecute("const p = Bun.spawn(['winget']); await tools.shell({})")).toBe(true)
+    expect(HybridPlugin.misusedExecute("const d = process.env.LOCALAPPDATA; await tools.shell({})")).toBe(true)
+  })
+
+  test("the refusal names the next plan step's command, or asks the expert", () => {
+    expect(HybridPlugin.executeBlocked({ id: "s2", command: "winget list" })).toContain('return await tools.shell({ command: "winget list" })')
+    expect(HybridPlugin.executeBlocked(undefined)).toContain("ask_expert")
+  })
+
+  test("the plan request and the local prompt name the shell tool", () => {
+    const plan = Schema.decodeUnknownSync(HybridExpert.Plan)({
+      summary: "x",
+      steps: [{ id: "s1", goal: "g", command: "echo hi", verify: "echo hi" }],
+    })
+    const text = HybridPlugin.planRequest("p1", HybridExpert.progress(plan, []))
+    expect(text).toContain("call the shell tool with the command: echo hi")
+    expect(HybridPlugin.planRequest("p1", HybridExpert.progress(plan, []), 0, false)).toContain(
+      'return await tools.shell({ command: "echo hi" })',
+    )
+    const direct = HybridExpert.render(LOCAL_TEXT, { delegate: "", toolRules: HybridPlugin.toolRules(true) })
+    expect(direct).toContain("TOOL RULES")
+    expect(direct).toContain("with the `shell` tool")
+    const code = HybridExpert.render(LOCAL_TEXT, { delegate: "", toolRules: HybridPlugin.toolRules(false) })
+    expect(code).toContain("You have no `shell` tool")
+    expect(code).toContain("return await tools.shell({ command:")
+  })
+})
+
+describe("HybridPlugin stalled turns", () => {
+  test("the stalled request gives the user the plan's commands", () => {
+    const text = HybridPlugin.stalledRequest(4, [
+      { id: "s1", goal: "check", command: "Test-Path x" },
+      { id: "s2", goal: "note" },
+    ])
+    expect(text).toContain("ran no command")
+    expect(text).toContain("[s1] check: Test-Path x")
+    expect(text).not.toContain("[s2]")
+  })
+
+  test("after idle rounds the plan request asks for the tool call only", () => {
+    const plan = Schema.decodeUnknownSync(HybridExpert.Plan)({
+      summary: "x",
+      steps: [{ id: "s1", goal: "g", command: "echo hi", verify: "echo hi" }],
+    })
+    const board = HybridExpert.progress(plan, [])
+    expect(HybridPlugin.planRequest("p1", board)).not.toContain("tool call only")
+    expect(HybridPlugin.planRequest("p1", board, 2)).toContain("tool call only")
+  })
+})
+
+describe("HybridPlugin behind-the-scenes trace", () => {
+  test("a request keeps the whole body and lists the tools it offered", () => {
+    const body = JSON.stringify({
+      model: "qwen3:8b",
+      messages: [{ role: "system", content: "rules" }, { role: "user", content: "hi" }],
+      tools: [{ type: "function", function: { name: "shell" } }, { type: "function", function: { name: "read" } }],
+    })
+    const summary = HybridPlugin.summarizeRequest(body)
+    expect(summary).toMatchObject({ message_count: 2, tool_count: 2, tool_names: ["shell", "read"] })
+    expect(JSON.stringify(summary)).toContain("rules")
+  })
+
+  test("a streamed reply is put together: text, reasoning, tool calls, finish reason", () => {
+    const sse = [
+      { choices: [{ delta: { reasoning: "think " } }] },
+      { choices: [{ delta: { reasoning: "more" } }] },
+      { choices: [{ delta: { content: "Hel" } }] },
+      { choices: [{ delta: { content: "lo" } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "shell", arguments: '{"command":' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"ls"}' } }] } }] },
+      { choices: [{ finish_reason: "tool_calls", delta: {} }], usage: { completion_tokens: 9 } },
+    ]
+      .map((chunk) => `data: ${JSON.stringify(chunk)}`)
+      .join("\n\n")
+    expect(HybridPlugin.summarizeResponse(`${sse}\n\ndata: [DONE]\n`)).toEqual({
+      content: "Hello",
+      reasoning: "think more",
+      tool_calls: [{ name: "shell", arguments: '{"command":"ls"}' }],
+      finish_reason: "tool_calls",
+      usage: { completion_tokens: 9 },
+      chunks: 7,
+    })
+  })
+
+  test("a reply that is only reasoning shows empty text beside the reasoning", () => {
+    const sse = `data: ${JSON.stringify({ choices: [{ delta: { reasoning: "hmm" }, finish_reason: "length" }] })}\n`
+    expect(HybridPlugin.summarizeResponse(sse)).toMatchObject({ content: "", reasoning: "hmm", finish_reason: "length" })
+  })
+
+  test("a body that is not a stream is kept as it is", () => {
+    expect(HybridPlugin.summarizeResponse("plain text")).toEqual({ raw: "plain text" })
   })
 })

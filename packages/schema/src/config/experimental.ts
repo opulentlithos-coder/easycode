@@ -66,10 +66,18 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
         "Subagent the session's model is told to hand a task to when it still fails after the expert's steps, such as an agent configured with the expert model and normal tools.",
     }),
     max_consults_per_turn: PositiveInt.pipe(optional).annotate({
-      description: "Most ask_expert calls a single user turn may make. Defaults to 3.",
+      description: "Most ask_expert calls a single user turn may make. Defaults to no limit.",
     }),
     max_consults_per_session: PositiveInt.pipe(optional).annotate({
-      description: "Most ask_expert calls a session may make. Defaults to 10.",
+      description: "Most ask_expert calls a session may make. Defaults to no limit.",
+    }),
+    reuse_skills: Schema.Boolean.pipe(optional).annotate({
+      description:
+        "Match a new prompt to existing learned skills and inject the best one. Set false to ignore existing skills (new ones can still be learned). Defaults to true.",
+    }),
+    local_tools: Schema.String.pipe(Schema.Array, optional).annotate({
+      description:
+        'Tools the smaller model is given, by name. Every other tool is hidden from it, because a small model does better with fewer tools and each one costs prompt tokens. Defaults to the shell, file, web and expert tools. Use ["*"] to give it every tool.',
     }),
     escalate_after: PositiveInt.pipe(optional).annotate({
       description:
