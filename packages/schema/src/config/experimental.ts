@@ -79,6 +79,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       description:
         'Tools the smaller model is given, by name. Every other tool is hidden from it, because a small model does better with fewer tools and each one costs prompt tokens. Defaults to the shell, file, web and expert tools. Use ["*"] to give it every tool.',
     }),
+    max_prompt_tokens: PositiveInt.pipe(optional).annotate({
+      description:
+        "Largest prompt, in estimated tokens, that the smaller model is sent. When the chat would be bigger, the oldest messages are dropped and the newest kept, along with the user's own latest message. Meant for providers with a small per-minute token limit. Defaults to no limit.",
+    }),
     escalate_after: PositiveInt.pipe(optional).annotate({
       description:
         "Failed tool calls of the same command, or consecutive failed tool calls, before the model is reminded to ask the expert or delegate. Defaults to 2.",

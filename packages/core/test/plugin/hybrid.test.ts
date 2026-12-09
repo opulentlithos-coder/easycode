@@ -880,6 +880,75 @@ describe("HybridPlugin.selfCheckRequest", () => {
   })
 })
 
+describe("HybridPlugin.withoutSkillList", () => {
+  test("removes the skill list and keeps the rest of the system text", () => {
+    const text = [
+      "# Your Model",
+      "- Name: GPT OSS 20B",
+      "Skills provide specialized instructions and workflows for specific tasks.",
+      "Use the skill tool to load a skill when a task matches its description.",
+      "<available_skills>",
+      "  <skill><id>docs</id></skill>",
+      "</available_skills>",
+      "",
+      "Today's date: Wed Dec 09 2026",
+    ].join("\n")
+    expect(HybridPlugin.withoutSkillList(text)).toBe(
+      ["# Your Model", "- Name: GPT OSS 20B", "", "Today's date: Wed Dec 09 2026"].join("\n"),
+    )
+  })
+
+  test("removes the line for no skills and leaves text without a list alone", () => {
+    const text = ["a", "Skills provide specialized instructions.", "No skills are currently available.", "b"].join("\n")
+    expect(HybridPlugin.withoutSkillList(text)).toBe("a\nb")
+    expect(HybridPlugin.withoutSkillList("nothing to remove")).toBe("nothing to remove")
+  })
+})
+
+describe("HybridPlugin.trimHistory", () => {
+  const message = (role: string, text: string, source?: string) => ({ role, text, ...(source ? { metadata: { source } } : {}) })
+  const anchor = (item: { role: string; metadata?: { source?: string } }) => item.role === "user" && item.metadata?.source !== "hybrid"
+  const big = "x".repeat(400)
+  const chat = [
+    message("user", "task"),
+    message("assistant", big),
+    message("tool", big),
+    message("assistant", big),
+    message("tool", big),
+    message("user", "continue", "hybrid"),
+    message("assistant", "newest"),
+  ]
+
+  test("keeps everything that fits", () => {
+    expect(HybridPlugin.trimHistory(chat, { fixed: 0, budget: 10_000, anchor })).toEqual(chat)
+  })
+
+  test("drops the oldest messages, keeps the user's task and the newest messages", () => {
+    const kept = HybridPlugin.trimHistory(chat, { fixed: 0, budget: 150, anchor })
+    expect(kept[0]).toEqual(chat[0])
+    expect(kept.at(-1)).toEqual(chat.at(-1))
+    expect(kept.length).toBeLessThan(chat.length)
+  })
+
+  test("never starts the kept steps at a tool result without the call that made it", () => {
+    for (const budget of [100, 200, 330, 450, 600]) {
+      const kept = HybridPlugin.trimHistory(chat, { fixed: 0, budget, anchor })
+      const rest = kept.slice(kept[0] === chat[0] ? 1 : 0)
+      expect(rest[0]?.role).not.toBe("tool")
+    }
+  })
+
+  test("keeps the call with its result when only the result would fit", () => {
+    const calls = [message("user", "task"), message("assistant", big), message("tool", "ok")]
+    const kept = HybridPlugin.trimHistory(calls, { fixed: 0, budget: 20, anchor })
+    expect(kept.map((item) => item.role)).toEqual(["user", "assistant", "tool"])
+  })
+
+  test("keeps the newest message even when it alone is over the budget", () => {
+    expect(HybridPlugin.trimHistory(chat, { fixed: 100_000, budget: 10, anchor }).at(-1)).toEqual(chat.at(-1))
+  })
+})
+
 describe("HybridPlugin.localTools", () => {
   const all = ["shell", "read", "automation_create", "opencode_artifact_create", "experimental_image_generate", "subagent", "ask_expert", "run_as_admin", "execute"]
 
@@ -914,6 +983,11 @@ describe("HybridPlugin.readSettings", () => {
       humanFeedback: "manual",
       retentionDays: 30,
     })
+  })
+
+  test("max_prompt_tokens is off unless configured", () => {
+    expect(HybridPlugin.readSettings([], "/data").maxPromptTokens).toBeUndefined()
+    expect(HybridPlugin.readSettings([document({ max_prompt_tokens: 7000 })], "/data").maxPromptTokens).toBe(7000)
   })
 
   test("local_tools replaces the default tools of the smaller model", () => {

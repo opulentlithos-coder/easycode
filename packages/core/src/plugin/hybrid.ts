@@ -98,6 +98,37 @@ export const LOCAL_TOOLS = [
   ADMIN_TOOL,
 ]
 
+/**
+ * The system text without the list of the user's skills. The list is for the skill tool: when the smaller model has no
+ * such tool, the list only costs prompt tokens (a few thousand with a dozen skills) and is no use to it.
+ */
+export function withoutSkillList(text: string) {
+  return text.replace(/Skills provide specialized instructions[\s\S]*?(?:<\/available_skills>|No skills are currently available\.)\n?/, "")
+}
+
+/**
+ * The messages that fit in a prompt of `budget` tokens (about four characters each) next to the `fixed` characters of
+ * system text and tools. The oldest messages are dropped; the user's own latest message (`anchor`) is always kept so the
+ * task is not lost, and what is kept starts at a whole step, never at a tool result without the call that made it.
+ */
+export function trimHistory<M extends { readonly role: string }>(
+  messages: ReadonlyArray<M>,
+  input: { readonly fixed: number; readonly budget: number; readonly anchor: (message: M) => boolean },
+) {
+  const sizes = messages.map((message) => JSON.stringify(message).length)
+  const room = input.budget * 4 - input.fixed
+  if (sizes.reduce((sum, size) => sum + size, 0) <= room) return [...messages]
+  const anchor = messages.findLastIndex(input.anchor)
+  const spare = room - (anchor === -1 ? 0 : sizes[anchor])
+  const start = messages.findIndex((_, index) => sizes.slice(index).reduce((sum, size) => sum + size, 0) <= spare)
+  // The newest step is kept even when it alone is over budget. A tool result goes with the assistant message that
+  // made the call, so a start on a result moves back to that message: a result without its call is rejected by providers.
+  const first = start === -1 ? messages.length - 1 : start
+  const back = Array.from({ length: first + 1 }, (_, index) => first - index).find((index) => messages[index].role !== "tool")
+  const from = Math.max(anchor + 1, back ?? first)
+  return [...(anchor === -1 || from <= anchor ? [] : [messages[anchor]]), ...messages.slice(from)]
+}
+
 /** The tool names the smaller model keeps; the delegate subagent tool stays only when a delegate agent is set. */
 export function localTools(tools: ReadonlyArray<string>, allowed: ReadonlyArray<string>, delegate: boolean) {
   if (allowed.includes("*")) return [...tools]
@@ -408,6 +439,10 @@ export const Plugin = define({
         Object.keys(event.tools)
           .filter((name) => !keep.has(name))
           .forEach((name) => delete event.tools[name])
+        if (!keep.has("skill"))
+          event.system.forEach((part, index) => {
+            event.system[index] = { ...part, text: withoutSkillList(part.text) }
+          })
         const turn = turnOf(event.sessionID)
         const skill = turn?.skill ? learned.get(turn.skill) : undefined
         event.system.push(
@@ -431,6 +466,24 @@ export const Plugin = define({
             ].join("\n"),
           ),
         )
+        if (current.maxPromptTokens) {
+          const before = event.messages.length
+          const kept = trimHistory(event.messages, {
+            // The instructions part also carries its sources in metadata, which is not sent, so only the text counts.
+            fixed: event.system.reduce((sum, part) => sum + part.text.length, 0) + JSON.stringify(event.tools).length,
+            budget: current.maxPromptTokens,
+            anchor: (message) => message.role === "user" && message.metadata?.source !== "hybrid",
+          })
+          event.messages.splice(0, event.messages.length, ...kept)
+          if (turn && kept.length < before)
+            yield* emit({
+              sessionID: event.sessionID,
+              turnID: turn.id,
+              actor: "plugin",
+              type: "context.trimmed",
+              data: { budget_tokens: current.maxPromptTokens, messages_before: before, messages_after: kept.length },
+            })
+        }
         if (!turn) return
         if (skill && !turn.injected) {
           turn.injected = true
@@ -1536,6 +1589,7 @@ export interface Settings {
   readonly perSession: number
   readonly reuseSkills: boolean
   readonly localTools: ReadonlyArray<string>
+  readonly maxPromptTokens?: number
   readonly escalateAfter: number
   readonly learn: boolean
   readonly skillsDirectory: string
@@ -1555,6 +1609,7 @@ export function readSettings(entries: ReadonlyArray<Entry>, data: string): Setti
   const expert = last("expert")
   const delegateAgent = last("delegate_agent")
   const trace = last("trace")
+  const maxPromptTokens = last("max_prompt_tokens")
   return {
     ...(expert ? { expert } : {}),
     ...(delegateAgent ? { delegateAgent } : {}),
@@ -1562,6 +1617,7 @@ export function readSettings(entries: ReadonlyArray<Entry>, data: string): Setti
     perSession: last("max_consults_per_session") ?? Number.POSITIVE_INFINITY,
     reuseSkills: last("reuse_skills") ?? true,
     localTools: last("local_tools") ?? LOCAL_TOOLS,
+    ...(maxPromptTokens ? { maxPromptTokens } : {}),
     escalateAfter: last("escalate_after") ?? 2,
     learn: last("learn") ?? true,
     skillsDirectory: last("skills_directory") ?? path.join(data, "hybrid", "skills"),
