@@ -1,5 +1,6 @@
 import type { LocalAgentVerifier } from "../../src/plugin/local-agent/verifier.js"
 import { more, unclear } from "./more.js"
+import { toolUse } from "./tooluse.js"
 
 /**
  * A benchmark task: a starting folder, the request, and checks the machine runs. `solution` is a known-good change,
@@ -158,4 +159,4 @@ const core: ReadonlyArray<Task> = [
   },
 ]
 
-export const tasks: ReadonlyArray<Task> = [...core, ...more, ...unclear]
+export const tasks: ReadonlyArray<Task> = [...core, ...more, ...unclear, ...toolUse]

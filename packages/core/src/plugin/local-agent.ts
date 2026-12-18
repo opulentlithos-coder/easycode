@@ -16,6 +16,7 @@ import { AbsolutePath } from "../schema.js"
 import { Skill } from "../skill.js"
 import { LocalAgentEscalation } from "./local-agent/escalation.js"
 import { LocalAgentGuard } from "./local-agent/guard.js"
+import { LocalAgentTools } from "./local-agent/tools.js"
 import { LocalAgentLearn } from "./local-agent/learn.js"
 import { LocalAgentMetrics } from "./local-agent/metrics.js"
 import { LocalAgentPolicy } from "./local-agent/policy.js"
@@ -29,6 +30,19 @@ export const LOG_ENV = "OPENCODE_LOCAL_AGENT_LOG"
 export const TASK_ENV = "OPENCODE_LOCAL_AGENT_TASK"
 
 const SKILL_PREFIX = "local-agent:skill:"
+
+// Looked up once: the model is told what this machine has, so it does not run a command that is not installed.
+const TOOLS = ["git", "bun", "node", "npm", "python", "pip", "pwsh", "docker", "cargo", "go", "java"]
+
+function environment() {
+  const installed = TOOLS.filter((name) => Bun.which(name) !== null)
+  return [
+    "<local-agent-environment>",
+    `- System: ${process.platform} ${process.arch}, ${os.release()}. Shell: ${process.platform === "win32" ? "PowerShell" : (process.env.SHELL ?? "sh")}.`,
+    `- Installed: ${installed.join(", ") || "none of the common tools"}. A command that is not listed is probably not installed: do not run it again after it was not found.`,
+    "</local-agent-environment>",
+  ].join("\n")
+}
 
 const RULES = [
   "<local-agent-rules>",
@@ -54,6 +68,10 @@ type Turn = {
   toolCalls: number
   loops: number
   blocked: number
+  /** Calls whose tool name was repaired, and calls to a tool that does not exist. */
+  renamed: number
+  unknownTools: number
+  readonly tools: Map<string, { calls: number; failed: number }>
   stalled: number
   rounds: number
   expertCalls: number
@@ -72,6 +90,7 @@ export const Plugin = define({
     const skills = yield* Skill.Service
     const activeSkills: { current: ReadonlyArray<LocalAgentLearn.Meta> } = { current: [] }
     const turns = new Map<string, Turn>()
+    const machine = environment()
     const answers = LocalAgentEscalation.cache()
     const limits = LocalAgentEscalation.DEFAULT_LIMITS
     const decodeMeta = Schema.decodeUnknownOption(LocalAgentLearn.Meta)
@@ -142,6 +161,9 @@ export const Plugin = define({
           toolCalls: 0,
           loops: 0,
           blocked: 0,
+          renamed: 0,
+          unknownTools: 0,
+          tools: new Map(),
           stalled: 0,
           rounds: 0,
           expertCalls: 0,
@@ -156,10 +178,13 @@ export const Plugin = define({
     )
 
     yield* ctx.session.hook("context", (event) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const turn = turns.get(event.sessionID)
         if (!turn) return
-        event.system.push(SystemPart.make(RULES))
+        event.system.push(SystemPart.make(RULES), SystemPart.make(machine))
+        const registered = new Set((yield* ctx.tool.list()).map((tool) => tool.id))
+        const tools = LocalAgentTools.guide(new Set(Object.keys(event.tools)), registered)
+        if (tools) event.system.push(SystemPart.make(tools))
       }),
     )
 
@@ -173,6 +198,33 @@ export const Plugin = define({
     // Policy and the loop guard run in code, before the command runs: the model does not decide its own safety.
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
+        // A call made from inside Code Mode already names a real tool; only a call at the top level can carry a bad name.
+        if (!event.info) {
+          const known = new Set([...(yield* ctx.tool.list()).map((tool) => tool.id), "execute"])
+          const name = LocalAgentTools.clean(event.tool, known)
+          const turn = turns.get(event.sessionID)
+          if (turn && name !== event.tool) turn.renamed++
+          event.tool = name
+          if (!known.has(name)) {
+            if (turn) turn.unknownTools++
+            const advice = LocalAgentTools.advice(name, process.platform)
+            if (advice) return yield* new Tool.Error({ message: advice })
+          }
+        }
+        const file = fileTarget(event.tool, event.input)
+        if (file !== undefined) {
+          const verdict = LocalAgentPolicy.classifyPath(file)
+          if (verdict.level === "confirm")
+            yield* ctx.permission.assert({
+              sessionID: event.sessionID,
+              agent: event.agent,
+              action: "local_agent.file",
+              resources: [file],
+              source: { type: "tool", messageID: event.messageID, id: event.id },
+              metadata: { reason: verdict.reason },
+            })
+          return
+        }
         const command = shellCommand(event.tool, event.input)
         if (command === undefined) return
         const turn = turns.get(event.sessionID)
@@ -206,6 +258,8 @@ export const Plugin = define({
         const turn = turns.get(event.sessionID)
         if (!turn) return
         turn.toolCalls++
+        const seen = turn.tools.get(event.tool) ?? { calls: 0, failed: 0 }
+        turn.tools.set(event.tool, { calls: seen.calls + 1, failed: seen.failed + (event.status === "completed" ? 0 : 1) })
         const command = shellCommand(event.tool, event.input)
         if (command === undefined) return
         const code = event.status === "completed" ? exitCode(event.result.output) : null
@@ -273,7 +327,7 @@ export const Plugin = define({
           const summary = { status: "fail" as const, results: [] }
           turn.rounds++
           if (LocalAgentVerifier.next(summary, turn.rounds, limits.verifyFailures) === "retry")
-            return yield* say(event.sessionID, turn, "The last build or test command failed. Read its output, fix the cause and run it again.", "Verification failed")
+            return yield* say(event.sessionID, turn, "The last build or test command failed. If the request was to change the code, read its output, fix the cause and run it again. If you were only asked to run it or to report its result, do not change any file: report the result.", "Verification failed")
           const decision = LocalAgentEscalation.decide(
             { verifyFailures: turn.rounds, stalledSteps: turn.stalled, steps: turn.steps, unknownReview: false, expertCalls: turn.expertCalls },
             limits,
@@ -300,6 +354,9 @@ export const Plugin = define({
           toolCalls: turn.toolCalls,
           loops: turn.loops,
           blocked: turn.blocked,
+          renamedTools: turn.renamed,
+          unknownTools: turn.unknownTools,
+          tools: Object.fromEntries(turn.tools),
           expertCalls: turn.expertCalls,
           tokens: turn.tokens,
           expertTokens: 0,
@@ -348,6 +405,14 @@ export const Plugin = define({
     })
   }),
 })
+
+// The tools that read or change one file by path. Which tool a call is for is the name the hook reports.
+const FILE_TOOLS = new Set(["read", "write", "edit"])
+
+function fileTarget(tool: string, input: unknown) {
+  if (!FILE_TOOLS.has(tool) || typeof input !== "object" || input === null || !("path" in input)) return undefined
+  return typeof input.path === "string" ? input.path : undefined
+}
 
 function shellCommand(tool: string, input: unknown) {
   if (tool !== "shell" || typeof input !== "object" || input === null || !("command" in input)) return undefined

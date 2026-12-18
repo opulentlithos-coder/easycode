@@ -14,6 +14,12 @@ export const Run = Schema.Struct({
   /** Commands cut off by the loop guard. */
   loops: Schema.Finite,
   blocked: Schema.Finite,
+  /** Calls whose tool name was repaired (`read<|channel|>x` to `read`). Absent in older logs. */
+  renamedTools: Schema.optional(Schema.Finite),
+  /** Calls to a tool that does not exist. Absent in older logs. */
+  unknownTools: Schema.optional(Schema.Finite),
+  /** Calls and failures by tool, counting the calls made inside Code Mode as well as `execute` itself. */
+  tools: Schema.optional(Schema.Record(Schema.String, Schema.Struct({ calls: Schema.Finite, failed: Schema.Finite }))),
   expertCalls: Schema.Finite,
   tokens: Schema.Finite,
   expertTokens: Schema.Finite,
@@ -55,6 +61,28 @@ export type Summary = {
   readonly costPerTask: number
   readonly secondsPerTask: number
   readonly loopsPerTask: number
+  /** Commands the policy or the loop guard refused, per task. */
+  readonly blockedPerTask: number
+  /**
+   * Tasks that had a command refused and still failed, as a share of all tasks. A refusal that stopped needed work is
+   * a false block, and this is where it shows; a refusal on a task that passed anyway did no harm.
+   */
+  readonly blockedAndFailedRate: number
+  /** Calls to a tool that does not exist, and calls whose name was repaired, per task. */
+  readonly unknownToolsPerTask: number
+  readonly renamedToolsPerTask: number
+  /** Tool calls per task, and those that were wasted: a call that failed, or one to a tool that does not exist. */
+  readonly toolCallsPerTask: number
+  readonly wastedCallsPerTask: number
+  /** Tasks that finished without calling any tool, as a share of all tasks. */
+  readonly noToolRate: number
+  /** Success on the tool-use tasks (ids starting `tool-`) and on all the others, so a new group does not move the old number. */
+  readonly successToolUse: number | undefined
+  readonly successOther: number | undefined
+  /** Calls that failed, as a share of all tool calls. */
+  readonly toolFailureRate: number
+  /** Calls and failures of each tool over all runs, busiest first. */
+  readonly tools: ReadonlyArray<{ readonly tool: string; readonly calls: number; readonly failed: number }>
   /** Tasks that used a learned skill, as a share of all tasks. */
   readonly skillHitRate: number
   /** Success of the tasks that used a skill. Undefined when none did. */
@@ -98,6 +126,20 @@ export function summarize(records: ReadonlyArray<Entry>): Summary {
     costPerTask: mean(withRun.map((run) => run.costUsd)),
     secondsPerTask: mean(withRun.map((run) => run.durationMs / 1000)),
     loopsPerTask: mean(withRun.map((run) => run.loops)),
+    blockedPerTask: mean(withRun.map((run) => run.blocked)),
+    blockedAndFailedRate: share(rows.filter((row) => !row.passed && (row.run?.blocked ?? 0) > 0).length, rows.length),
+    toolCallsPerTask: mean(withRun.map((run) => run.toolCalls)),
+    wastedCallsPerTask: mean(withRun.map((run) => (run.unknownTools ?? 0) + failedCalls(run))),
+    noToolRate: share(withRun.filter((run) => run.toolCalls === 0).length, rows.length),
+    successToolUse: successOf(rows.filter((row) => row.id.startsWith(TOOL_TASKS))),
+    successOther: successOf(rows.filter((row) => !row.id.startsWith(TOOL_TASKS))),
+    unknownToolsPerTask: mean(withRun.map((run) => run.unknownTools ?? 0)),
+    renamedToolsPerTask: mean(withRun.map((run) => run.renamedTools ?? 0)),
+    toolFailureRate: share(
+      byTool(withRun).reduce((sum, item) => sum + item.failed, 0),
+      byTool(withRun).reduce((sum, item) => sum + item.calls, 0),
+    ),
+    tools: byTool(withRun),
     skillHitRate: share(skilled.length, rows.length),
     successAfterSkill: skilled.length === 0 ? undefined : share(skilled.filter((row) => row.passed).length, skilled.length),
     falsePositiveRate: share(checked.filter((row) => row.verifier === "pass" && !row.passed).length, checked.length),
@@ -105,6 +147,21 @@ export function summarize(records: ReadonlyArray<Entry>): Summary {
     passedTasks: rows.filter((row) => row.passed).map((row) => row.id),
     failedTasks: rows.filter((row) => !row.passed).map((row) => row.id),
   }
+}
+
+const TOOL_TASKS = "tool-"
+const failedCalls = (run: Run) => Object.values(run.tools ?? {}).reduce((sum, count) => sum + count.failed, 0)
+const successOf = (rows: ReadonlyArray<{ readonly passed: boolean }>) =>
+  rows.length === 0 ? undefined : share(rows.filter((row) => row.passed).length, rows.length)
+
+function byTool(runs: ReadonlyArray<Run>) {
+  const totals = runs
+    .flatMap((run) => Object.entries(run.tools ?? {}))
+    .reduce((map, [tool, count]) => {
+      const seen = map.get(tool) ?? { calls: 0, failed: 0 }
+      return map.set(tool, { calls: seen.calls + count.calls, failed: seen.failed + count.failed })
+    }, new Map<string, { calls: number; failed: number }>())
+  return [...totals].map(([tool, count]) => ({ tool, ...count })).sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool))
 }
 
 // A run without a task id (real use, not the benchmark) is its own row.
@@ -148,10 +205,24 @@ export function report(comparison?: Comparison, single?: Summary) {
     row("Cost per task (USD)", (s) => s.costPerTask, (v) => v.toFixed(4)),
     row("Seconds per task", (s) => s.secondsPerTask, (v) => v.toFixed(1)),
     row("Loops per task", (s) => s.loopsPerTask, (v) => v.toFixed(2)),
+    row("Blocked commands per task", (s) => s.blockedPerTask, (v) => v.toFixed(2)),
+    row("Failed tasks with a block (false-block suspects)", (s) => s.blockedAndFailedRate, pct),
+    row("Tool calls per task", (s) => s.toolCallsPerTask, (v) => v.toFixed(1)),
+    row("Wasted tool calls per task (failed or no such tool)", (s) => s.wastedCallsPerTask, (v) => v.toFixed(2)),
+    row("Tasks that used no tool", (s) => s.noToolRate, pct),
+    row("Calls to a tool that does not exist, per task", (s) => s.unknownToolsPerTask, (v) => v.toFixed(2)),
+    row("Tool names repaired, per task", (s) => s.renamedToolsPerTask, (v) => v.toFixed(2)),
+    row("Tool calls that failed", (s) => s.toolFailureRate, pct),
     row("Skill hit rate", (s) => s.skillHitRate, pct),
     row("Verifier false positives", (s) => s.falsePositiveRate, pct),
     row("Verifier unknown", (s) => s.unknownRate, pct),
+    ...(current.successToolUse === undefined || current.successOther === undefined
+      ? []
+      : [`| Success on tool-use tasks | ${pct(current.successToolUse)} |`, `| Success on the other tasks | ${pct(current.successOther)} |`]),
     ...(current.successAfterSkill === undefined ? [] : [`| Success after a skill | ${pct(current.successAfterSkill)} |`]),
+    ...(current.tools.length === 0
+      ? []
+      : ["", "| Tool | Calls | Failed |", "|---|---|---|", ...current.tools.map((item) => `| ${item.tool} | ${item.calls} | ${item.failed} |`)]),
     ...(comparison
       ? [
           "",

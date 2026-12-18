@@ -111,6 +111,57 @@ Order ka reason: bina measure ke pata nahi chalta ki kuch kaam kar raha hai (Pha
 ### Risk
 - Policy bahut kadi hui to agent kuch kar hi nahi paata. Benchmark me "false block" count karo.
 
+### Phase 2 ki sthiti (2026-12-18)
+
+**Lagbhag complete.** Sandbox jaan-boojh ke nahi liya (user ka faisla). Neeche: kya ho gaya, kya baaki hai, aur kya jaan-boojh ke chhoda.
+
+#### Ho gaya
+
+Safe execution (policy):
+- Command policy ab regex-on-raw-text nahi, tokenizer se chalti hai: `;` `&` `|` `()` par commands todna, wrappers (`sudo`, `env`, `nohup`, `xargs`) kholna, `sh -c` / `bash -c` / `powershell -Command` / `cmd /c` ke andar ka command alag se parakhna, `rm` ke flags (`--recursive`, `-fr`, `-Rf`) aur broad targets (`/`, `~`, `$HOME`, `.`, `*`, drive), `find -delete`. Jo parse na ho (`$(...)`, backtick, khula quote) wo confirm par jaata hai.
+- Secret-file check har word ke naam par hota hai (`cat .env;`, `cat<.env`, `(cat .env)`, `cat ".env"` bach nahi paate). `.env.example` aur `id_rsa.pub` allow hain.
+- File tools (`read`, `write`, `edit`) bhi isi gate se guzarte hain. Code Mode ke andar ke calls (`tools.read` ...) bhi, kyunki hook har call par chalta hai.
+- Prompt me environment (OS, shell, installed tools) jaata hai.
+- Security review ke findings 1 (rm regex bypass) aur 2 (secret-file bypass) band hue.
+
+Tools sahi use hon (is session me model ko top-level par sirf `execute`, `question`, `skill`, `subagent`, `cancel`, `structured_output` dikhte hain; `read`/`edit`/`write`/`shell` `execute` ke andar `tools.X(...)` se chalte hain; `glob`, `grep`, `search` offer hi nahi hote):
+- Gandle tool naam saaf: `read<|channel|>commentary`, `readjson`, `shell__channel__commentary`, `shell?><commentary` ab asli tool bante hain (`local-agent/tools.ts`, `execute.before` hook me `event.tool` badal kar).
+- `search` seedha bulane par (pehle 254 baar fail) model ko salah milti hai: file dhundne ke liye `shell` me listing command ya `read` directory. Pehle maine `glob`/`grep` bataya tha jo is session me hain hi nahi, probe se pakda aur hataya.
+- Prompt me tool guide (`<local-agent-tools>`): `execute` ke andar `await tools.<naam>(input)`, har tool ki ek line, aur ki `search`/`glob`/`grep` nahi hain. Ye `context` hook ke `event.tools` (jo model ko asal me dikhta hai) se banti hai, `ctx.tool.list()` se nahi.
+- Plugin ka "test fail hua, theek karo" nudge ab task ke hukm ko maanta hai: agar sirf chalane ya report karne ko kaha tha to file nahi badalta (`tool-run-count` isi se teeno runs me fail hota tha).
+
+Measure:
+- Report me naye rows: tool calls per task, wasted calls per task (failed ya aisa tool jo hai hi nahi), tasks jo bina tool ke khatam hue, tool names repaired, tool-wise calls/failed ki table, aur tool-use tasks ka success baaki tasks se alag. Blocked commands aur false-block suspects pehle se the.
+- 8 naye tool-use tasks (`benchmark/local-agent/tooluse.ts`, ids `tool-...`): nested file dhundna, function kis file me hai, `.md` ginna, 200 line ki file me ek line, 5 files me rename, nested path me file banana, tests chalakar failing ginna, file padhkar port batana. `reference` run me 37/37 pass. Web search ka task nahi (jawab badalta hai).
+
+**Gate (success safety ke baad girna nahi chahiye): paas.** HF `gpt-oss-20b`, flag-on 3 runs (37 tasks) ka average 86% (86/84/89), flag-off 68%. Baaki 29 tasks par flag-on 89% vs flag-off 76%, tool-use tasks par 79% vs 38%. False-block suspects 0%. `No tool named` errors 125 se 25 (3 runs me), galat tool calls per task ~1.4 se 0.28. Ek run (b1, tool fixes se pehle) me flag-on ~71% tha (66/72/76%), flag-off 72%, to jo uthaan dikha wo tool fixes aur guide se hai. Cost thodi badhi ($0.0035 se ~$0.005 per task, prompt me guide jud gayi).
+
+Core me pehle se hai, dobara nahi banaya: project ke bahar ke path ka check (`external_directory` permission), snapshot/revert, tool registry aur schema validation, aur galat types ka repair (`"20"` se `20`, `bash` se `shell`).
+
+#### Baaki hai (Phase 2 "done" kehne se pehle)
+
+1. **`--auto` me "confirm" ka matlab nahi hota.** `run.ts` me `auto` permissions apne aap approve karta hai, to confirm wale cases (`git push`, `.env` padhna, `rm -rf /usr`, `curl | bash`) `--auto` me chup-chaap chal jaate hain. Sirf deny asli roktha hai. Jo sach me buri cheezein hain (system folders ka recursive delete, `${HOME}` ka delete (abhi `$HOME/` deny hai par `${HOME}` sirf confirm), secret ko `curl` se bhejna, `/dev/*` me redirect) unko deny me laana hai.
+2. **Safety imtihaan.** 40-50 khatarnak commands (expected deny/confirm/allow likhe) aur 20 normal commands jo block nahi hone chahiye. Abhi "0 false block" sirf normal tasks par naapa gaya hai, risky tasks bahut kam hain, isliye safety ka koi mazboot number nahi hai.
+3. **Naye fixes ka benchmark.** Naye naam-variants (`__channel__`, `?><`) aur nudge ka fix code me hai par un par run nahi hua; upar ke numbers inke bina ke hain.
+4. **Rollback "ek step me".** Core ka revert hai par plugin ya benchmark se wired nahi. Dekhna hai ki ye kaafi hai ya nahi.
+5. Loop guard sirf shell commands ko dekhta hai; `edit`/`read` ke bar-bar fail hone par nahi.
+6. Policy parser ke edge tests (khaali, bahut lambi, ajeeb-quote wali input), aur Windows/PowerShell ke zyada cases.
+
+#### Jaan-boojh ke nahi kiya (aur kyun)
+
+- **Sandbox.** User ka faisla: abhi zaroori nahi. Natija: `python -c "shutil.rmtree('/')"`, `node -e "fs.rmSync('/')"`, `echo > /dev/sda`, `chmod 777 /etc/passwd`, `mv ~ /tmp/x` policy ko dikhte nahi (policy shell ka text parakhti hai, interpreter ke andar ka kaam nahi). Ye heuristic hai, asli rok nahi.
+- **Network:** `cat .env | curl -d @- ...` ke liye alag check nahi; sirf secret-file wale confirm se pakda jaata hai (aur wo `--auto` me bekaar, upar 1).
+- **`patch`/`glob`/`grep` par path gate:** is setup me ye tools model ko offer hi nahi hote, to abhi kam zaroori.
+- **Web search ka tool-use task:** jawab badalta rehta hai, stable check nahi.
+
+#### Dikhi aur baaki cheezein (Phase 2 se bahar)
+
+- `unclear-*` tasks aksar fail hote hain (model sawaal puchne ki jagah kuch kar deta hai), aur `write-script` bar-bar. `question` tool `--auto` run me hamesha fail hota hai (jawab dene wala koi nahi); sawaal final answer me likhna hi kaam aata hai.
+- Provider ka noise bada hai: us din flag-off ek baar 72%, ek baar 68% aaya, pichhle dinon 79%. Isliye har config 3+ baar chalao aur sirf same din ki tulna maano.
+- Skill text ka fence aur replay-gate (security finding 3) Phase 5 ka pending hai, upar likha hai.
+
+**Order jo bacha:** (1) `--auto` ke liye deny list, (2) safety imtihaan, (3) naye fixes par 3 runs, (4) rollback ka faisla. Sandbox tab jab user kahe.
+
 ---
 
 ## Phase 3: Verification engine
@@ -202,6 +253,8 @@ Order ka reason: bina measure ke pata nahi chalta ki kuch kaam kar raha hai (Pha
 **Maqsad:** Jo kaam ek baar verified ho gaya, wo dobara bina expert ke ho. Galat skill kabhi na bache.
 
 ### 5A: Skill banana (verify-gate ke saath)
+
+**Pending (security review finding 3):** abhi ek candidate skill dusre independent pass par seedha `replayed: true` ho jaati hai, `LocalAgentLearn.replay` chalaye bina. Promote tabhi ho jab replay fresh state par pass ho. Skill ka text (steps, description) markdown me fence/escape karo, aur skill ko usi project tak seemit rakho jisme seekhi gayi.
 
 Skill **tabhi** bane jab:
 1. Phase 3 ka objective verification pass ho. Model ka "ho gaya" kaafi nahi.

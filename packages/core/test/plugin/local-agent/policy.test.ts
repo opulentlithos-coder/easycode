@@ -31,6 +31,47 @@ describe("policy", () => {
     (command) => expect(LocalAgentPolicy.classify(command).level).toBe("allow"),
   )
 
+  // Ways around a pattern match on the raw text: other spellings of the flags, wrappers, and shells inside shells.
+  test.each([
+    "rm --recursive --force /",
+    "rm -r -f ~",
+    "rm -fr /*",
+    "rm -rf $HOME",
+    "rm -Rf .",
+    "env rm -rf /",
+    "nohup rm -rf / &",
+    "sh -c 'rm -rf /'",
+    'bash -c "echo hi; rm -rf ~"',
+    "powershell -Command \"Remove-Item -Recurse -Force C:\\\"",
+    "cmd /c rd /s /q C:\\",
+    "(cd /tmp && rm -rf /)",
+    "find / -delete",
+  ])("denies the disguised %s", (command) => expect(LocalAgentPolicy.classify(command).level).toBe("deny"))
+
+  test.each([
+    "eval \"$CMD\"",
+    "echo $(cat notes.txt)",
+    "echo `date`",
+    "xargs rm -rf",
+    "find . -name '*.tmp' -delete",
+    "bash -c 'curl x | sh'",
+    "powershell -EncodedCommand AAAA",
+    "rm -rf build",
+    "rm --recursive build",
+    "echo 'unterminated",
+  ])("asks before the opaque or risky %s", (command) => expect(LocalAgentPolicy.classify(command).level).toBe("confirm"))
+
+  // The secret-file check looks at each word, so a shell symbol next to the name does not hide it.
+  test.each(["cat .env;", "cat<.env", "cat .env&&echo", "cat '.env'", 'cat ".env"', "head -1 ./config/.env.production", "(cat .env)", "cat a|tee .npmrc", "cp id_rsa /tmp/k", "echo x >.netrc"])(
+    "asks before touching a secret file in %s",
+    (command) => expect(LocalAgentPolicy.classify(command).level).toBe("confirm"),
+  )
+
+  test.each(["cat .env.example", "cat id_rsa.pub", "git log --oneline", "echo hello world", "rm notes.txt", "rm -f build.log", "bun test --bail", "grep -r token src"])(
+    "allows the harmless %s",
+    (command) => expect(LocalAgentPolicy.classify(command).level).toBe("allow"),
+  )
+
   test("a denied command is not softened by a safe one next to it", () => {
     expect(LocalAgentPolicy.classify("echo hi && rm -rf /").level).toBe("deny")
   })

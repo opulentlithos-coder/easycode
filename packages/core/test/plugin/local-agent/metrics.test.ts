@@ -21,6 +21,20 @@ const run = (taskID: string, change: Partial<LocalAgentMetrics.Run> = {}): Local
 const result = (taskID: string, passed: boolean, at = 2): LocalAgentMetrics.Result => ({ kind: "result", taskID, at, passed })
 
 describe("metrics", () => {
+  test("a refusal on a task that then failed is a false-block suspect, and one on a task that passed is not", () => {
+    const summary = LocalAgentMetrics.summarize([
+      run("a", { blocked: 2 }),
+      result("a", true),
+      run("b", { blocked: 1 }),
+      result("b", false),
+      run("c"),
+      result("c", false),
+    ])
+    expect(summary.blockedPerTask).toBeCloseTo(1)
+    expect(summary.blockedAndFailedRate).toBeCloseTo(1 / 3)
+    expect(LocalAgentMetrics.report(undefined, summary)).toContain("false-block suspects")
+  })
+
   test("success comes from the benchmark check, and a verifier that said pass on a failed task is a false positive", () => {
     const summary = LocalAgentMetrics.summarize([
       run("a"),
@@ -71,5 +85,43 @@ describe("metrics", () => {
     expect(comparison.regressions).toEqual(["a"])
     expect(comparison.fixed).toEqual(["b"])
     expect(LocalAgentMetrics.report(comparison)).toContain("Regressions (passed before, fail now): a")
+  })
+
+  test("tool calls add up by tool, busiest first, and an older log without them still reads", () => {
+    const summary = LocalAgentMetrics.summarize([
+      run("a", { unknownTools: 3, renamedTools: 1, tools: { read: { calls: 4, failed: 1 }, execute: { calls: 6, failed: 3 } } }),
+      run("b", { tools: { read: { calls: 2, failed: 0 } } }),
+      run("c"),
+    ])
+    expect(summary.tools).toEqual([
+      { tool: "execute", calls: 6, failed: 3 },
+      { tool: "read", calls: 6, failed: 1 },
+    ])
+    expect(summary.toolFailureRate).toBeCloseTo(4 / 12)
+    expect(summary.unknownToolsPerTask).toBeCloseTo(1)
+    expect(summary.renamedToolsPerTask).toBeCloseTo(1 / 3)
+    const old = LocalAgentMetrics.parse(JSON.stringify(run("d")))
+    expect(old).toHaveLength(1)
+    expect(LocalAgentMetrics.report(undefined, summary)).toContain("| execute | 6 | 3 |")
+    expect(LocalAgentMetrics.report(undefined, LocalAgentMetrics.summarize([run("e")]))).not.toContain("| Tool |")
+  })
+
+  test("wasted calls, tasks with no tool, and the tool-use tasks are counted apart from the others", () => {
+    const summary = LocalAgentMetrics.summarize([
+      run("tool-a", { toolCalls: 4, unknownTools: 2, tools: { execute: { calls: 4, failed: 1 } } }),
+      result("tool-a", true),
+      run("tool-b", { toolCalls: 0 }),
+      result("tool-b", false),
+      run("c", { toolCalls: 2 }),
+      result("c", true),
+      run("d", { toolCalls: 2 }),
+      result("d", false),
+    ])
+    expect(summary.toolCallsPerTask).toBeCloseTo(2)
+    expect(summary.wastedCallsPerTask).toBeCloseTo(3 / 4)
+    expect(summary.noToolRate).toBeCloseTo(1 / 4)
+    expect(summary.successToolUse).toBeCloseTo(1 / 2)
+    expect(summary.successOther).toBeCloseTo(1 / 2)
+    expect(LocalAgentMetrics.summarize([run("c"), result("c", true)]).successToolUse).toBeUndefined()
   })
 })
