@@ -40,6 +40,7 @@ const every = (
   codemode_wait: { enabled: false, source: "default" },
   env_secrets: { enabled: false, source: "default" },
   model_speeds: { enabled: false, source: "default" },
+  local_agent: { enabled: false, source: "default" },
   opencode_api: local,
 })
 

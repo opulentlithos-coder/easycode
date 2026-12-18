@@ -1,0 +1,3 @@
+# Benchmark run output: regenerate with script/local-agent-bench.ts
+*.jsonl
+*.log

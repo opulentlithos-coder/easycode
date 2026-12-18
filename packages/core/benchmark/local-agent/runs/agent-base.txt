@@ -1,0 +1,1 @@
+bun run C:/Users/Krishna/Desktop/EasyCode/easycode/packages/cli/src/index.ts run --auto -m huggingface/openai/gpt-oss-20b $env:BENCH_QUERY

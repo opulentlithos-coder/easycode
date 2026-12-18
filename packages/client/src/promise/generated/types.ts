@@ -3123,6 +3123,7 @@ export type ConfigEntry =
           rich_media?: boolean
           mcp_apps?: boolean
           sidebar_multi_select?: boolean
+          local_agent?: boolean
           env_secrets?: boolean
           video_generate?:
             | boolean
